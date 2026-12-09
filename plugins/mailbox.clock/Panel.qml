@@ -41,7 +41,7 @@ Panel {
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
 
-  // ---- Today. SystemClock keeps this honest across midnight so the
+  // ---- Today. WallClock keeps this honest across midnight so the
   //      highlight rolls over without the panel being reopened.
   property date today: new Date()
   readonly property string todayKey: Model.keyForDate(today)
@@ -211,8 +211,11 @@ Panel {
   // The addresses `event view` came back with, so an edit can send only
   // the difference: new pills as `invite`, gone ones as `uninvite`.
   property var formOriginalInvitees: []
-  // Which summary value is currently an inline editor ("" = display mode).
+  // Which summary value is currently an inline editor ("" = display mode),
+  // and the chip holding it, so Add can commit a value somebody is still
+  // looking at (it does not take focus, so the field never blurs).
   property string editingSegment: ""
+  property var openSlot: null
   // Roles the parser found in the phrase, as offsets into it.
   property var nlSegments: []
   // The calendar the phrase named, kept apart from the one in force: when
@@ -241,9 +244,42 @@ Panel {
     property bool dim: false
     property color tint: root.contentForeground
     property int align: Text.AlignLeft
-    signal commitText(string text)
+    // Tab leaves this slot for the named one, so a form reads in the order
+    // it is written. A slot that names no neighbour keeps Tab to itself.
+    property string nextSlot: ""
+    property string prevSlot: ""
+    signal commitText(string text, bool final)
 
     readonly property bool editing: root.editingSegment === slotName
+
+    // The field is written exactly once, when the edit starts, and then only
+    // by the person typing in it. Anything the pane derives while the edit is
+    // open (a parse, a default) changes the part, never the line under the
+    // caret: rewriting that line is what turns a typed "2" into 02:00 under
+    // the fingers, so the "0" of "20" lands in the wrong place.
+    onEditingChanged: {
+      if (editing) {
+        root.openSlot = slot
+        slotEdit.text = root.seedForSlot(slot.slotName, slot.editValue)
+        // The field is still invisible this frame, and an invisible item
+        // cannot take focus.
+        Qt.callLater(function() {
+          slotEdit.forceActiveFocus()
+          slotEdit.selectAll()
+        })
+      } else if (root.openSlot === slot) {
+        root.openSlot = null
+      }
+    }
+
+    // What Enter would commit, for the ways out that never blur the field:
+    // the Add button does not take focus, so a value somebody is still
+    // looking at would otherwise be dropped.
+    function commitNow() {
+      if (!slot.editing) return
+      slot.commitText(slotEdit.text, true)
+      root.editingSegment = ""
+    }
 
     implicitWidth: Math.max(slotText.implicitWidth + Style.space(8), Style.space(48))
     implicitHeight: slotText.implicitHeight + Style.space(6)
@@ -286,22 +322,31 @@ Panel {
       font.family: root.contentFontFamily
       font.pixelSize: slotText.font.pixelSize
       font.bold: slotText.font.bold
-      text: slot.editValue
-      // Write through on every keystroke. The Add button does not take
-      // focus, so accept/blur alone would lose a field left mid-edit.
-      onTextEdited: slot.commitText(text)
+      // Deliberately unbound: onEditingChanged seeds it once per edit, and a
+      // parse or a default never writes back into it. The write-through below
+      // keeps a part in step with the line while it is being typed, and a
+      // parse that fails writes nothing, so the text on screen is always the
+      // person's, not the parser's idea of it.
+      text: ""
+      onTextEdited: slot.commitText(text, false)
       onAccepted: {
-        slot.commitText(text)
+        slot.commitText(text, true)
         root.editingSegment = ""
       }
       Keys.onPressed: function(event) {
         if (event.key === Qt.Key_Escape) {
           root.editingSegment = ""
           event.accepted = true
+        } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+          var target = event.key === Qt.Key_Tab ? slot.nextSlot : slot.prevSlot
+          if (target === "") return
+          slot.commitText(text, true)
+          root.editingSegment = target
+          event.accepted = true
         }
       }
       onActiveFocusChanged: if (!activeFocus && slot.editing) {
-        slot.commitText(text)
+        slot.commitText(text, true)
         root.editingSegment = ""
       }
     }
@@ -312,12 +357,7 @@ Panel {
       enabled: !slot.editing
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onClicked: {
-        root.editingSegment = slot.slotName
-        slotEdit.text = slot.editValue
-        slotEdit.forceActiveFocus()
-        slotEdit.selectAll()
-      }
+      onClicked: root.editingSegment = slot.slotName
     }
   }
 
@@ -1383,19 +1423,27 @@ Panel {
     return root.formDate
   }
 
-  function commitStartDate(text) {
+  // A chip's field is open while somebody types in it, and half a word is not
+  // a value: "2" is on its way to "20", so the parts stay as they were until
+  // the edit ends (Enter, Tab, a click elsewhere, or Add's own commitNow).
+  // Writing every keystroke through is what made a single pressed digit turn
+  // into two o'clock before the second one was typed.
+  function commitStartDate(text, final) {
+    if (!final) return
     var key = Model.parseDateInput(text, root.selectedDayKey, Date.now())
     if (key) root.formDate = key
   }
 
-  function commitEndDate(text) {
+  function commitEndDate(text, final) {
+    if (!final) return
     var key = Model.parseDateInput(text, root.formDate || root.selectedDayKey, Date.now())
     if (!key) return
     root.formEndNextDay = false
     root.formEndDate = key === root.formDate ? "" : key
   }
 
-  function commitStartTime(text) {
+  function commitStartTime(text, final) {
+    if (!final) return
     var value = Model.parseTimeInput(text)
     if (!value) {
       // Emptying the start empties the span with it: an end alone would be
@@ -1410,19 +1458,34 @@ Panel {
     root.formStart = value
   }
 
-  function commitEndTime(text) {
-    // The first time typed into either chip is the start, an end on its own
-    // has nothing to end.
-    if (root.formStart === "") {
-      root.commitStartTime(text)
-      return
-    }
+  function commitEndTime(text, final) {
+    if (!final) return
     var value = Model.parseTimeInput(text)
     if (!value) {
       if (String(text || "").trim() === "") root.formEnd = ""
       return
     }
+    // An end on its own has nothing to end, so the start gets the default the
+    // end's field opened on, an hour behind: tapping the end of an all-day
+    // entry gives it the span it was going to get anyway.
+    if (root.formStart === "") root.formStart = Model.defaultStartTime(Date.now())
     root.formEnd = value
+  }
+
+  // The text a chip opens with: the value the part already has, or the default
+  // the pane would give it. A start is the next quarter hour, an end is an hour
+  // after the start, the same span the phrase assumes when it is only handed a
+  // start. Opening on a default and selecting all of it means the common case
+  // is one tap, and typing anything replaces the default instead of
+  // extending it.
+  function seedForSlot(name, value) {
+    if (String(value === undefined || value === null ? "" : value) !== "") return String(value)
+    if (name === "startTime") return Model.defaultStartTime(Date.now())
+    if (name === "endTime") {
+      var start = root.formStart !== "" ? root.formStart : Model.defaultStartTime(Date.now())
+      return Model.defaultEndTime(start, root.formDuration)
+    }
+    return ""
   }
   readonly property string formRecurrenceValue: {
     var r = formRecurrence
@@ -1731,6 +1794,9 @@ Panel {
   readonly property var entryCheck: Model.buildQuickAddRequest(root.assembleDraft(), Date.now(), root.pickedCalendar)
 
   function commitEntry() {
+    // A value somebody is still looking at belongs to the entry on the way
+    // out: Add does not take focus, so the field's own commit never comes.
+    if (root.openSlot) root.openSlot.commitNow()
     // An address typed into the invite field but never confirmed with Enter
     // is still somebody the meeting is meant for.
     if (root.pickedCalendarTeams && inviteeField.text.indexOf("@") !== -1) {
@@ -2052,6 +2118,10 @@ Panel {
     root.goToToday()
   }
 
+  function resync() {
+    clock.resync()
+  }
+
   function goToToday() {
     root.viewYear = today.getFullYear()
     root.viewMonth = today.getMonth()
@@ -2232,9 +2302,9 @@ Panel {
     })
   })
 
-  SystemClock {
+  WallClock {
     id: clock
-    precision: SystemClock.Minutes
+    step: 60000
     onDateChanged: {
       if (Model.keyForDate(clock.date) === String(root.todayKey)) return
       var followToday = root.viewingCurrentMonth
@@ -3563,7 +3633,7 @@ Panel {
                       display: root.dayLabel(root.formDate)
                       editValue: root.formDate
                       tint: root.roleDateColor
-                      onCommitText: function(text) { root.commitStartDate(text) }
+                      onCommitText: function(text, final) { root.commitStartDate(text, final) }
                     }
 
                     SlotEdit {
@@ -3576,7 +3646,8 @@ Panel {
                       dim: root.formAllDay || root.formStart === ""
                       editValue: root.formStart
                       tint: root.roleTimeColor
-                      onCommitText: function(text) { root.commitStartTime(text) }
+                      nextSlot: "endTime"
+                      onCommitText: function(text, final) { root.commitStartTime(text, final) }
                     }
                   }
 
@@ -3606,7 +3677,7 @@ Panel {
                       display: root.dayLabel(root.entryEndDateKey())
                       editValue: root.entryEndDateKey()
                       tint: root.roleDateColor
-                      onCommitText: function(text) { root.commitEndDate(text) }
+                      onCommitText: function(text, final) { root.commitEndDate(text, final) }
                     }
 
                     SlotEdit {
@@ -3620,7 +3691,8 @@ Panel {
                       dim: root.formAllDay || root.formEnd === ""
                       editValue: root.formEnd
                       tint: root.roleTimeColor
-                      onCommitText: function(text) { root.commitEndTime(text) }
+                      prevSlot: "startTime"
+                      onCommitText: function(text, final) { root.commitEndTime(text, final) }
                     }
                   }
                 }

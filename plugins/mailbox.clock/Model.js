@@ -45,6 +45,11 @@ function clockFormats(vertical) {
   return vertical ? VERTICAL_CLOCK_FORMATS.slice() : CLOCK_FORMATS.slice()
 }
 
+function clockNeedsSeconds(format) {
+  var text = String(format === undefined || format === null ? "" : format)
+  return /s/.test(text.replace(/'[^']*'?/g, ""))
+}
+
 // The presets in a fixed order, plus the configured alternate and current
 // format when they are something else. The order must not depend on which
 // entry is current: cycling writes the result back to shell.json, and a ring
@@ -261,6 +266,10 @@ function monthGrid(year, month, weekStart, todayKey, eventIndex, taskIndex) {
     })
   }
   return weeks
+}
+
+function msUntilNextTick(nowMs, step) {
+  return step - nowMs % step
 }
 
 function stepMonth(year, month, delta) {
@@ -2807,6 +2816,16 @@ function defaultEndTime(startTime, durationMinutes) {
   return nlTimeLabel(minutes)
 }
 
+// What a time chip offers the moment it is opened with nothing in it: the next
+// quarter hour, the step the meet-link errand takes too, because nobody plans
+// an event the clock has already passed. Capped at 23:45 so the default never
+// becomes a time on the next day without saying so.
+function defaultStartTime(nowMs) {
+  var now = new Date(nowMs === undefined ? Date.now() : nowMs)
+  var minutes = now.getHours() * 60 + now.getMinutes()
+  return nlTimeLabel(Math.min(23 * 60 + 45, Math.ceil(minutes / 15) * 15))
+}
+
 // The phrase owns what it says; the pane owns the rest. `current` is what is
 // on screen, `applied` is what the previous parse put there, the difference
 // between the two is what somebody typed into a chip or a row by hand, and
@@ -2971,11 +2990,14 @@ if (typeof module !== "undefined") {
     repeatOptions: repeatOptions,
     phraseHasRole: phraseHasRole,
     defaultEndTime: defaultEndTime,
+    defaultStartTime: defaultStartTime,
     mergeEntryDraft: mergeEntryDraft,
     shouldSuggestAddress: shouldSuggestAddress,
     addressLines: addressLines,
     addressSuggestion: addressSuggestion,
     parseAddressSuggestions: parseAddressSuggestions,
-    preferCountryFirst: preferCountryFirst
+    preferCountryFirst: preferCountryFirst,
+    clockNeedsSeconds: clockNeedsSeconds,
+    msUntilNextTick: msUntilNextTick
   }
 }

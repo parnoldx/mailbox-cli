@@ -1105,6 +1105,15 @@ test("defaultEndTime is an hour on, wrapping past midnight", () => {
   assert.equal(Model.defaultEndTime("", null), "")
 })
 
+// The time a chip opens on: the next quarter hour, and at the end of the day
+// the last quarter that is still tonight rather than the next day.
+test("defaultStartTime is the next quarter hour", () => {
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:33:00+02:00")), "13:45")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:45:00+02:00")), "13:45")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:46:00+02:00")), "14:00")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T23:50:00+02:00")), "23:45")
+})
+
 // ---- Tasks: placement, the week bucket, and the display-only rollover.
 
 function task(overrides) {
@@ -1546,4 +1555,12 @@ test("a locked Teams draft edits without resending teams", () => {
   const args = Model.requestToArgs(built.request)
   assert.equal(args.cmd[1], "edit")
   assert.equal(args.args.teams, undefined)
+})
+
+test("msUntilNextTick and clockNeedsSeconds follow WallClock contract", () => {
+  assert.equal(Model.msUntilNextTick(60000, 60000), 60000)
+  assert.equal(Model.msUntilNextTick(60001, 60000), 59999)
+  assert.equal(Model.msUntilNextTick(1500, 1000), 500)
+  assert.equal(Model.clockNeedsSeconds("HH:mm:ss"), true)
+  assert.equal(Model.clockNeedsSeconds("ddd 'Sat' HH:mm"), false)
 })

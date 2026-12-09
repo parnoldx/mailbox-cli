@@ -93,6 +93,30 @@ test("right-click opens the entry pane, not Thunderbird", () => {
   assert.ok(!/RightButton.*newEventOn/.test(src), "right-click still calls newEventOn")
 })
 
+// The chip is seeded once when the edit opens, opens on a default when the part
+// has no value, and commits what was typed when the edit ends. Writing every
+// keystroke through is what made one pressed digit into two o'clock before the
+// second one arrived, and binding the field to the value it edits is what
+// rewrote the line under the caret.
+test("a chip opens on a default and commits when the edit ends", () => {
+  for (const needle of [
+    "onTextEdited: slot.commitText(text, false)",
+    "slot.commitText(text, true)",
+    "function seedForSlot",
+    "seedForSlot(slot.slotName, slot.editValue)",
+    "root.openSlot.commitNow()",
+    "function commitNow",
+    "Model.defaultStartTime",
+    "Model.defaultEndTime(start, root.formDuration)"
+  ]) {
+    assert.ok(src.indexOf(needle) !== -1, "missing " + needle)
+  }
+  assert.ok(src.indexOf("text: slot.editValue") === -1,
+    "the field is bound to the value it edits again")
+  assert.ok(src.indexOf("slotEdit.text = slot.editValue") === -1,
+    "a click rewrites the field again")
+})
+
 test("the Teams toggle and the invite row are wired to the daemon and the roster", () => {
   for (const needle of [
     "pickedCalendarTeams",           // the roster's teams flag gates the rows
@@ -197,6 +221,38 @@ test("every Process that reads stdout is actually started", () => {
     at = src.indexOf("Process {", end)
   }
   assert.ok(blocks > 0, "no Process with a collector found to check")
+})
+
+test("Tab carries the event form from the start time to the end time", () => {
+  // The usual flow: type the start, Tab, type the end.
+  const slot = name => {
+    const at = src.indexOf('slotName: "' + name + '"')
+    assert.notEqual(at, -1, "no " + name + " slot")
+    return src.slice(at, at + 800)
+  }
+  assert.match(slot("startTime"), /nextSlot: "endTime"/)
+  assert.match(slot("endTime"), /prevSlot: "startTime"/)
+  assert.ok(src.indexOf("Qt.Key_Backtab") !== -1, "Shift+Tab has to come back")
+  // A field whose editing starts from code has to take the focus too, and it
+  // is seeded before it does.
+  const hookAt = src.indexOf("onEditingChanged: {")
+  assert.notEqual(hookAt, -1, "no onEditingChanged hook")
+  const hook = src.slice(hookAt, hookAt + 600)
+  assert.match(hook, /if \(editing\)/)
+  assert.match(hook, /slotEdit\.text = root\.seedForSlot/)
+  assert.match(hook, /forceActiveFocus/)
+})
+
+test("WallClock and resync are wired on BarWidget and Panel", () => {
+  const barSrc = fs.readFileSync(path.join(__dirname, "..", "BarWidget.qml"), "utf8")
+  assert.ok(src.indexOf("SystemClock {") === -1, "Panel.qml still uses SystemClock")
+  assert.ok(barSrc.indexOf("SystemClock {") === -1, "BarWidget.qml still uses SystemClock")
+  assert.ok(src.indexOf("WallClock {") !== -1, "Panel.qml missing WallClock")
+  assert.ok(barSrc.indexOf("WallClock {") !== -1, "BarWidget.qml missing WallClock")
+  assert.ok(src.indexOf("function resync()") !== -1, "Panel.qml missing resync()")
+  assert.ok(barSrc.indexOf("function resync()") !== -1, "BarWidget.qml missing resync()")
+  const ipcMatches = barSrc.match(/function resync\(\): void \{ root\.broadcast\("resync"\) \}/g) || []
+  assert.equal(ipcMatches.length, 2, "expected resync() IPC handler on both omarchy.clock and mailbox.clock")
 })
 
 if (require.main === module || process.argv[1] && process.argv[1].endsWith("panel-static.test.js")) {

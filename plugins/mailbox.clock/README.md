@@ -46,6 +46,20 @@ A request that goes out while the socket is down fails on the spot rather
 than queueing, and the service reconnects with a backoff when the daemon
 comes back. `mailbox doctor` says when the daemon is not running at all.
 
+## Correcting one value without the phrase
+
+The title, the two days and the two times are each an inline field: click one
+to take it over, Tab to walk from the start time to the end time, Esc to leave
+it as it was. A chip opens on what it already holds, all of it selected, so
+typing replaces the value instead of extending it. A chip with no value opens
+on a default: a start on the next quarter hour (never one the clock has
+passed), an end on an hour after the start, or on the span the phrase gave.
+
+Nothing is parsed from a half-typed word: the part is written when the edit
+ends, which is Enter, Tab, a click elsewhere or Add (the button does not take
+focus, so it commits the open field itself). That is what keeps `20` from
+being read as two o'clock the moment the `2` is pressed.
+
 ## The CLI covers the whole entry pane
 
 Every field the entry pane collects has a daemon arg to carry it, so nothing

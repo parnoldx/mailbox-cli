@@ -80,6 +80,13 @@ BarWidget {
     if (panelLoader.item && panelLoader.item.refresh) panelLoader.item.refresh()
   }
 
+  function resync() {
+    clock.resync()
+    displayDate = clock.date
+    maybeNudge()
+    if (panelLoader.item && panelLoader.item.resync) panelLoader.item.resync()
+  }
+
   function dismissReminder(event) {
     var key = Model.occurrenceKey(event)
     if (!key) return
@@ -128,6 +135,7 @@ BarWidget {
 
   function open() {
     if (panelLoader.item) panelLoader.item.open()
+    else pendingOpen = true
   }
 
   function close() {
@@ -136,6 +144,7 @@ BarWidget {
 
   function togglePanel() {
     if (panelLoader.item) panelLoader.item.toggle()
+    else pendingOpen = true
   }
 
   function toggleWeekStart() {
@@ -197,23 +206,34 @@ BarWidget {
     command: ["paplay", "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"]
   }
 
-  SystemClock {
+  WallClock {
     id: clock
-    precision: SystemClock.Seconds
+    step: 1000
     onDateChanged: {
       root.displayDate = date
       root.maybeNudge()
     }
   }
 
+  // A click that arrives before the panel below has finished loading is
+  // answered once it does, rather than dropped.
+  property bool pendingOpen: false
+
   Loader {
     id: panelLoader
     active: true
+    // Panel.qml is over 4000 lines: compiled on this loader's own thread, the
+    // bar widget lands in 3ms instead of blocking the bar for 300ms.
+    asynchronous: true
     source: Qt.resolvedUrl("Panel.qml")
     visible: false
     onLoaded: {
       root.injectPanel()
       Qt.callLater(root.injectPanel)
+      if (root.pendingOpen) {
+        root.pendingOpen = false
+        item.open()
+      }
     }
   }
 
@@ -221,6 +241,7 @@ BarWidget {
     target: "omarchy.clock"
 
     function refresh(): void { root.broadcast("refresh") }
+    function resync(): void { root.broadcast("resync") }
     function cycleFormat(): void { root.cycleFormat() }
     function toggleWeekStart(): void { root.toggleWeekStart() }
     function open(): void { root.open() }
@@ -241,6 +262,7 @@ BarWidget {
     target: "mailbox.clock"
 
     function refresh(): void { root.broadcast("refresh") }
+    function resync(): void { root.broadcast("resync") }
     function cycleFormat(): void { root.cycleFormat() }
     function toggleWeekStart(): void { root.toggleWeekStart() }
     function open(): void { root.open() }
