@@ -41,7 +41,7 @@ func serveWatch(t *testing.T, lines ...daemon.Change) *daemon.Request {
 		}
 		_ = json.Unmarshal(sc.Bytes(), &got)
 		enc := json.NewEncoder(conn)
-		_ = enc.Encode(daemon.Response{ID: "1", OK: true})
+		_ = enc.Encode(daemon.Response{ID: got.ID, OK: true})
 		for _, c := range lines {
 			_ = enc.Encode(c)
 		}
@@ -125,5 +125,46 @@ func TestWatchWithNoDaemonSaysSo(t *testing.T) {
 	}
 	if !strings.Contains(errs, "no daemon listening") {
 		t.Fatalf("stderr = %q", errs)
+	}
+}
+
+func TestWatchReportsRejectedSubscription(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "s.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("MAILBOX_SOCKET", socket)
+
+	var got daemon.Request
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sc := bufio.NewScanner(conn)
+		if !sc.Scan() {
+			return
+		}
+		_ = json.Unmarshal(sc.Bytes(), &got)
+		_ = json.NewEncoder(conn).Encode(daemon.Response{
+			ID: got.ID, OK: false, Code: "usage", Error: "unknown event: bogus",
+		})
+	}()
+	defer func() { <-done }()
+
+	_, errs, code := run(t, "watch", "--events", "bogus", "--timeout", "1s")
+	if got.ID == "" {
+		t.Fatal("watch request omitted ID")
+	}
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want ExitUsage (%d); stderr=%q", code, ExitUsage, errs)
+	}
+	if !strings.Contains(errs, "unknown event") {
+		t.Fatalf("stderr = %q, want rejection error", errs)
 	}
 }

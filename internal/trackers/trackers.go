@@ -5,8 +5,10 @@
 package trackers
 
 import (
-	"regexp"
+	"io"
 	"strings"
+
+	"golang.org/x/net/html"
 )
 
 // Identify returns the service that owns url, or empty when it is not a known
@@ -27,10 +29,10 @@ func Identify(url string) string {
 	return ""
 }
 
-// InHTML reports the named services whose pixels appear in html, plus
+// InHTML reports the named services whose pixels appear in doc, plus
 // "tracker" when a 1×1 image is not on the list. Order is first-seen.
-func InHTML(html string) []string {
-	if html == "" {
+func InHTML(doc string) []string {
+	if doc == "" {
 		return nil
 	}
 	var out []string
@@ -42,62 +44,88 @@ func InHTML(html string) []string {
 		seen[name] = true
 		out = append(out, name)
 	}
-	for _, src := range imgSrcs(html) {
+
+	z := html.NewTokenizer(strings.NewReader(doc))
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			if z.Err() == io.EOF {
+				break
+			}
+			break
+		}
+		if tt != html.StartTagToken && tt != html.SelfClosingTagToken {
+			continue
+		}
+		tn, hasAttr := z.TagName()
+		if !hasAttr || !strings.EqualFold(string(tn), "img") {
+			continue
+		}
+		var src, width, height, style string
+		for {
+			k, v, more := z.TagAttr()
+			switch strings.ToLower(string(k)) {
+			case "src":
+				if src == "" {
+					src = strings.TrimSpace(string(v))
+				}
+			case "width":
+				if width == "" {
+					width = strings.TrimSpace(string(v))
+				}
+			case "height":
+				if height == "" {
+					height = strings.TrimSpace(string(v))
+				}
+			case "style":
+				if style == "" {
+					style = string(v)
+				}
+			}
+			if !more {
+				break
+			}
+		}
+		if src == "" {
+			continue
+		}
 		if name := Identify(src); name != "" {
 			add(name)
 			continue
 		}
-		if isPixel(src, html) {
+		if isPixelDims(width, height, style) {
 			add("tracker")
 		}
 	}
 	return out
 }
 
-var imgRe = regexp.MustCompile(`(?is)<img\b([^>]*)>`)
-var srcRe = regexp.MustCompile(`(?i)\bsrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
-var dimRe = regexp.MustCompile(`(?i)\b(width|height)\s*=\s*["']?(0|1)(px)?["']?`)
-
-func imgSrcs(html string) []string {
-	var out []string
-	for _, m := range imgRe.FindAllStringSubmatch(html, -1) {
-		attr := m[1]
-		sm := srcRe.FindStringSubmatch(attr)
-		if sm == nil {
-			continue
-		}
-		src := strings.Trim(sm[1], `"'`)
-		out = append(out, src)
-	}
-	return out
+func isTinyDim(v string) bool {
+	s := strings.ToLower(strings.TrimSpace(v))
+	s = strings.TrimSuffix(s, "!important")
+	s = strings.TrimSpace(s)
+	return s == "0" || s == "1" || s == "0px" || s == "1px"
 }
 
-// isPixel is the generic 1×1 heuristic, used only when Identify did not name
-// a service. It looks at the tag that contains src, not at CSS.
-func isPixel(src, html string) bool {
-	lowerSrc := strings.ToLower(src)
-	for _, m := range imgRe.FindAllStringSubmatch(html, -1) {
-		attr := m[1]
-		sm := srcRe.FindStringSubmatch(attr)
-		if sm == nil {
+func isPixelDims(width, height, style string) bool {
+	wTiny, hTiny := isTinyDim(width), isTinyDim(height)
+	if wTiny && hTiny {
+		return true
+	}
+	if style == "" {
+		return false
+	}
+	for _, decl := range strings.Split(style, ";") {
+		prop, val, ok := strings.Cut(decl, ":")
+		if !ok {
 			continue
 		}
-		if strings.ToLower(strings.Trim(sm[1], `"'`)) != lowerSrc {
-			continue
-		}
-		w := dimRe.FindAllStringSubmatch(attr, -1)
-		hasW, hasH := false, false
-		for _, d := range w {
-			switch strings.ToLower(d[1]) {
-			case "width":
-				hasW = true
-			case "height":
-				hasH = true
-			}
-		}
-		if hasW && hasH {
-			return true
+		switch strings.ToLower(strings.TrimSpace(prop)) {
+		case "width":
+			wTiny = isTinyDim(val)
+		case "height":
+			hTiny = isTinyDim(val)
 		}
 	}
-	return false
+	return wTiny && hTiny
 }

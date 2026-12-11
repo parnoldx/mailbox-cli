@@ -308,6 +308,8 @@ func mdReplace(pattern *regexp.Regexp, text string, repl func(groups []string) s
 }
 
 func mdInline(text string) string {
+	// Strip NUL bytes so user input can never collide with slot placeholders.
+	text = strings.ReplaceAll(text, "\x00", "")
 	slots := []string{}
 	hold := func(fragment string) string {
 		slots = append(slots, fragment)
@@ -318,8 +320,11 @@ func mdInline(text string) string {
 		return hold("<code>" + escapeHTML(g[1]) + "</code>")
 	})
 	text = mdReplace(mdLinkRe, text, func(g []string) string {
-		href := escapeHTMLQuote(g[2])
 		label := escapeHTML(g[1])
+		if !allowedScheme(g[2]) {
+			return hold(label)
+		}
+		href := escapeHTMLQuote(g[2])
 		return hold(`<a href="` + href + `">` + label + `</a>`)
 	})
 	text = mdReplace(mdBoldRe, text, func(g []string) string {
@@ -333,8 +338,10 @@ func mdInline(text string) string {
 		return hold("<em>" + escapeHTML(inner) + "</em>")
 	})
 	text = escapeHTML(text)
-	for idx, fragment := range slots {
-		text = strings.ReplaceAll(text, "\x00"+strconv.Itoa(idx)+"\x00", fragment)
+	// Expand in reverse order so outer wrappers (bold/italic) containing inner
+	// placeholders (code/links) resolve completely.
+	for idx := len(slots) - 1; idx >= 0; idx-- {
+		text = strings.ReplaceAll(text, "\x00"+strconv.Itoa(idx)+"\x00", slots[idx])
 	}
 	return text
 }

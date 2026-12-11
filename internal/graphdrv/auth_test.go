@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -75,18 +76,41 @@ func signedInURL(t *testing.T, out string) *url.URL {
 	return u
 }
 
+// syncBuffer serializes writes from BrowserLogin against polling reads in signIn.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
 // signIn runs BrowserLogin the way a browser would: it waits for the authorize
 // address to appear, then answers the loopback redirect with what answer makes
 // of it. It returns the authorize address and how the sign-in ended.
-func signIn(t *testing.T, a *Auth, out *strings.Builder, answer func(*url.URL) string) (*url.URL, error) {
+func signIn(t *testing.T, a *Auth, out *syncBuffer, answer func(*url.URL) string) (*url.URL, error) {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- a.BrowserLogin(context.Background(), out) }()
+	go func() { done <- a.BrowserLogin(ctx, out) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
 	var authorize *url.URL
 	deadline := time.Now().Add(5 * time.Second)
 	for authorize == nil && time.Now().Before(deadline) {
-		if strings.Contains(out.String(), "authorize?") {
-			authorize = signedInURL(t, out.String())
+		if s := out.String(); strings.Contains(s, "authorize?") {
+			authorize = signedInURL(t, s)
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -99,7 +123,10 @@ func signIn(t *testing.T, a *Auth, out *strings.Builder, answer func(*url.URL) s
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	return authorize, <-done
+	err = <-done
+	// Re-arm done so the deferred wait returns immediately.
+	done <- nil
+	return authorize, err
 }
 
 func TestBrowserSignInAndRefreshAndARefusedSignIn(t *testing.T) {
@@ -119,7 +146,7 @@ func TestBrowserSignInAndRefreshAndARefusedSignIn(t *testing.T) {
 	if _, err := a.Token(ctx); !errors.Is(err, ErrSignIn) {
 		t.Fatalf("no sign-in yet: %v", err)
 	}
-	var out strings.Builder
+	var out syncBuffer
 	authorize, err := signIn(t, a, &out, func(u *url.URL) string {
 		login.challenge = u.Query().Get("code_challenge")
 		return "code=good&state=" + u.Query().Get("state")
@@ -184,7 +211,7 @@ func TestBrowserSignInChecksTheState(t *testing.T) {
 
 	a := NewAuth("example.com", "00000000-1111-2222-3333-444444444444",
 		filepath.Join(t.TempDir(), "graph-work.token.json"))
-	var out strings.Builder
+	var out syncBuffer
 	if _, err := signIn(t, a, &out, func(*url.URL) string {
 		return "code=good&state=wrong"
 	}); err == nil || !strings.Contains(err.Error(), "state") {

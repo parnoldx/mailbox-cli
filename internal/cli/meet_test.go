@@ -19,3 +19,14 @@ func TestMeetPrintsJustTheLink(t *testing.T) {
 		t.Errorf("printed %q on stderr", errs.String())
 	}
 }
+
+func TestMeetForwardsCopyFlag(t *testing.T) {
+	got := serveCapture(t)
+	_, errs, code := run(t, "meet", "Sync", "--copy")
+	if code != ExitOK {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	if copyFlag, _ := got.Args["copy"].(bool); !copyFlag {
+		t.Fatalf("args.copy = %v, want true", got.Args["copy"])
+	}
+}

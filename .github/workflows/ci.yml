@@ -22,4 +22,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: make build vet test
+      - run: make build vet
+      - run: go test -race ./...
+      - run: make site-check
+      - run: |
+          plugins/mailbox.clock/tests/run
+          plugins/mailbox.email/tests/run
+          plugins/pa.todo/tests/run

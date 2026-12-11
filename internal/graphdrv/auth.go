@@ -204,6 +204,12 @@ func (a *Auth) BrowserLogin(ctx context.Context, out io.Writer) error {
 	_ = openBrowser(ctx, authorize)
 
 	code := make(chan any, 1)
+	sendResult := func(v any) {
+		select {
+		case code <- v:
+		default:
+		}
+	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -212,19 +218,33 @@ func (a *Auth) BrowserLogin(ctx context.Context, out io.Writer) error {
 		q := r.URL.Query()
 		if e := q.Get("error"); e != "" {
 			fmt.Fprint(w, "The sign-in was refused. The details are in the terminal.")
-			code <- fmt.Errorf("the sign-in was refused: %s", e)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			sendResult(fmt.Errorf("the sign-in was refused: %s", e))
 			return
 		}
 		if q.Get("state") != state {
+			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, "Unknown sign-in answer.")
-			code <- errors.New("the sign-in answer carries the wrong state")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			sendResult(errors.New("the sign-in answer carries the wrong state"))
 			return
 		}
 		fmt.Fprint(w, "Signed in. You can close this tab and return to the terminal.")
-		code <- q.Get("code")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		sendResult(q.Get("code"))
 	})}
 	go srv.Serve(l)
-	defer srv.Close()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
 
 	var authCode string
 	select {

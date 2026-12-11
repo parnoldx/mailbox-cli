@@ -298,3 +298,26 @@ func TestCleanMarkdownCollapsesBlankRuns(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestMarkdownToHTMLRejectsUnsafeSchemesAndHandlesNestedInline(t *testing.T) {
+	xss := MarkdownToHTML("[click](javascript:alert(1)) and [data](data:text/html,hi)")
+	if strings.Contains(strings.ToLower(xss), "javascript:") || strings.Contains(strings.ToLower(xss), "data:") {
+		t.Fatalf("unsafe scheme survived MarkdownToHTML: %q", xss)
+	}
+	if !strings.Contains(xss, "click") || !strings.Contains(xss, "data") {
+		t.Fatalf("link label lost: %q", xss)
+	}
+
+	nested := MarkdownToHTML("**see [here](https://example.com)** and *run `ls` now*")
+	if strings.ContainsRune(nested, '\x00') {
+		t.Fatalf("NUL placeholder leaked into output: %q", nested)
+	}
+	for _, want := range []string{
+		`<strong>see <a href="https://example.com">here</a></strong>`,
+		`<em>run <code>ls</code> now</em>`,
+	} {
+		if !strings.Contains(nested, want) {
+			t.Fatalf("missing %q in %q", want, nested)
+		}
+	}
+}

@@ -47,6 +47,7 @@ func runMeet(in *input, stdout, stderr io.Writer) int {
 		Args: map[string]any{
 			"positional": in.Text(), "account": in.Str("account"),
 			"start": in.Str("start"), "end": in.Str("end"),
+			"copy": in.Bool("copy"),
 		},
 	}, in.JSON(), printMeet, stdout, stderr)
 }

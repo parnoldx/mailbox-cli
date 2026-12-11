@@ -37,3 +37,20 @@ func TestInHTMLDedupes(t *testing.T) {
 		t.Fatalf("InHTML = %v", got)
 	}
 }
+
+func TestInHTMLIgnoresLargeImagesWithLeadingOnesAndHandlesDataSrcAndEntities(t *testing.T) {
+	// width="100" height="100" must NOT be flagged as a 1x1 tracking pixel.
+	normal := `<img src="https://cdn.example.com/photo.png" width="100" height="100">
+<img src="https://cdn.example.com/hero.png" width="1200" height="1600">`
+	if got := InHTML(normal); len(got) != 0 {
+		t.Fatalf("normal images falsely flagged as trackers: %v", got)
+	}
+
+	// data-src before src, HTML entities in src, and CSS 1x1 pixels must be detected.
+	sneaky := `<img data-src="https://cdn.example.com/ok.png" src="https://example.us18.list-manage.com/tr&#97;ck/open.php?u=1">
+<img src="https://beacon.example.com/px" style="width: 1px; height: 1px;">`
+	got := InHTML(sneaky)
+	if len(got) != 2 || got[0] != "Mailchimp" || got[1] != "tracker" {
+		t.Fatalf("InHTML(sneaky) = %v, want [Mailchimp tracker]", got)
+	}
+}
