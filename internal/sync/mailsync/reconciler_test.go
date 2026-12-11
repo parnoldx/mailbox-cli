@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"mailbox/internal/mirror"
 )
@@ -513,5 +516,95 @@ func TestSyncAllFollowsTheOrderItWasAskedFor(t *testing.T) {
 		if i >= len(order) || order[i] != want[i] {
 			t.Fatalf("synced %v, asked for %v", order, want)
 		}
+	}
+}
+
+type hookDriver struct {
+	Driver
+	onFetchBodies func()
+}
+
+func (h *hookDriver) FetchBodies(ctx context.Context, folder string, uids []uint32) ([]Body, error) {
+	if h.onFetchBodies != nil {
+		h.onFetchBodies()
+	}
+	return h.Driver.FetchBodies(ctx, folder, uids)
+}
+
+func TestFetchBodiesDoesNotHoldMirrorWriteLock(t *testing.T) {
+	r, f, m := setup(t)
+	f.Deliver(box, "lock@example.com", "subject", "body")
+
+	wroteDuringFetch := false
+	r.Driver = &hookDriver{
+		Driver: f,
+		onFetchBodies: func() {
+			done := make(chan error, 1)
+			go func() {
+				tx, err := m.Begin("other")
+				if err != nil {
+					done <- err
+					return
+				}
+				if _, _, err := tx.UpsertMessage(mirror.Message{Key: "other@example.com"}); err != nil {
+					tx.Rollback()
+					done <- err
+					return
+				}
+				done <- tx.Commit()
+			}()
+			if err := <-done; err != nil {
+				t.Errorf("mirror write during FetchBodies failed: %v", err)
+			}
+			wroteDuringFetch = true
+		},
+	}
+
+	runSync(t, r)
+	if !wroteDuringFetch {
+		t.Fatal("FetchBodies hook never ran")
+	}
+}
+
+type overlapDriver struct {
+	Driver
+	active  atomic.Int32
+	overlap atomic.Int32
+}
+
+func (o *overlapDriver) Status(ctx context.Context, folders []string) ([]FolderStatus, error) {
+	if o.active.Add(1) > 1 {
+		o.overlap.Add(1)
+	}
+	defer o.active.Add(-1)
+	time.Sleep(15 * time.Millisecond)
+	return o.Driver.Status(ctx, folders)
+}
+
+func TestConcurrentSyncAndSyncAllAreSerialized(t *testing.T) {
+	r, f, _ := setup(t)
+	f.Deliver(box, "overlap@example.com", "hi", "body")
+	od := &overlapDriver{Driver: f}
+	r.Driver = od
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if i%2 == 0 {
+				_, _ = r.Sync(context.Background(), box)
+			} else {
+				_, _ = r.SyncAll(context.Background(), []string{box})
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if od.overlap.Load() != 0 {
+		t.Fatalf("detected %d overlapping Sync/SyncAll calls", od.overlap.Load())
 	}
 }

@@ -7,9 +7,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"modernc.org/sqlite"
@@ -19,16 +21,18 @@ import (
 // Mirror is the local copy of what the servers hold. It is the answer a read
 // command gives, not an optimisation in front of one (ADR-0001).
 type Mirror struct {
-	db   *sql.DB
-	path string
+	db      *sql.DB
+	path    string
+	writeMu sync.Mutex
 }
 
-// dsn is how the Mirror is opened, in both the read and the rebuild: WAL so a
-// sync and a command can hold it at once, a busy timeout so the loser of that
-// waits instead of failing, and foreign keys on so a Placement cannot outlive
-// its Message.
+// dsn is how the Mirror is opened, in both the read and the rebuild: a busy
+// timeout so the loser of a lock waits instead of failing, and foreign keys on
+// so a Placement cannot outlive its Message. WAL is enabled once in Open rather
+// than on every pooled connection.
 func dsn(path string) string {
-	return "file:" + path + "?_pragma=journal_mode(wal)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)"
+	u := url.URL{Scheme: "file", Path: path}
+	return u.String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)"
 }
 
 // Open opens the Mirror at path, creating it if absent. There is one schema and
@@ -49,6 +53,10 @@ func Open(path string) (*Mirror, error) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	if version == schemaVersion {
+		if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("enable wal on %s: %w", path, err)
+		}
 		return &Mirror{db: db, path: path}, nil
 	}
 	db.Close()
@@ -60,6 +68,10 @@ func Open(path string) (*Mirror, error) {
 	db, err = sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, err
+	}
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("enable wal on %s: %w", path, err)
 	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -413,10 +425,37 @@ func (m *Mirror) BoxCounts(account string) ([]BoxCount, error) {
 // the meta table holds.
 const labelPrefix = "label:"
 
+// BodyStatus reports whether the Mirror already holds a mirrored body for key
+// and whether another UID in folder already points at that same message row.
+// Reconcilers read this before opening a write transaction so network body
+// fetches never hold SQLite's write lock.
+func (m *Mirror) BodyStatus(account, key, folder string, uid uint32) (hasBody, hasOtherPlacement bool, err error) {
+	var id int64
+	var state string
+	err = m.db.QueryRow(`SELECT id, body_state FROM messages WHERE account = ? AND message_key = ?`,
+		account, key).Scan(&id, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	var other int
+	err = m.db.QueryRow(
+		`SELECT 1 FROM placements WHERE account = ? AND message_id = ? AND folder = ? AND uid != ? LIMIT 1`,
+		account, id, folder, uid).Scan(&other)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, err
+	}
+	return state == "mirrored", err == nil, nil
+}
+
 // RememberLabel records a label that exists. A label in use is already visible
 // in the flags of the mail carrying it; this is only how one nobody has applied
 // yet survives until they do.
 func (m *Mirror) RememberLabel(name string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	_, err := m.db.Exec(
 		`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`, labelPrefix+name, name)
 	return err
@@ -426,6 +465,8 @@ func (m *Mirror) RememberLabel(name string) error {
 // it is not touched: removing a label from mail is a write to the server, and
 // this is only the list.
 func (m *Mirror) ForgetLabel(name string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	_, err := m.db.Exec(`DELETE FROM meta WHERE key = ?`, labelPrefix+name)
 	return err
 }
@@ -556,7 +597,7 @@ func (m *Mirror) Labelled(account, label string, limit int) ([]Row, error) {
 		SELECT p.folder, p.uid
 		  FROM placements p JOIN messages m ON m.id = p.message_id
 		 WHERE p.account = ?
-		   AND ' ' || p.flags || ' ' LIKE '% ' || ? || ' %'
+		   AND instr(' ' || p.flags || ' ', ' ' || ? || ' ') > 0
 		 ORDER BY m.date DESC, p.uid DESC
 		 LIMIT ?`, account, label, limit)
 	if err != nil {

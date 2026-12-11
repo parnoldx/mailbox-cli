@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -340,5 +341,82 @@ func TestUnsentCountsEveryRowNotJustTheNewest(t *testing.T) {
 	}
 	if n, _ := c.Box.Unsent("other"); n != 0 {
 		t.Fatalf("Unsent leaked across accounts: %d", n)
+	}
+}
+
+func TestConcurrentDeliverAndDrainNeverSendTwice(t *testing.T) {
+	c, tr, _ := courier(t)
+	id := queue(t, c, "einmal nur")
+
+	// Also construct a second Courier sharing the same Outbox to exercise the
+	// SQL-level atomic Claim guard even without sharing c.mu.
+	c2 := &Courier{Box: c.Box, Transport: tr, Filer: c.Filer, SentBox: c.SentBox}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, fn := range []func(){
+		func() { _, _ = c.Deliver(context.Background(), id) },
+		func() { _, _ = c.Drain(context.Background()) },
+		func() { _, _ = c2.Deliver(context.Background(), id) },
+		func() { _, _ = c2.Drain(context.Background()) },
+	} {
+		wg.Add(1)
+		go func(f func()) {
+			defer wg.Done()
+			<-start
+			f()
+		}(fn)
+	}
+	close(start)
+	wg.Wait()
+
+	if tr.count() != 1 {
+		t.Fatalf("mail was sent %d times under concurrent Deliver/Drain, want 1", tr.count())
+	}
+}
+
+func TestAmbiguousSendErrorHoldsInsteadOfRequeueing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"eof", io.EOF},
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, tr, _ := courier(t)
+			tr.err = tc.err
+			id := queue(t, c, "ambiguous "+tc.name)
+
+			it, err := c.Deliver(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if it.State != Held {
+				t.Fatalf("state = %s, want held for ambiguous error %v", it.State, tc.err)
+			}
+			tr.err = nil
+			if _, err := c.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if tr.count() != 0 {
+				t.Fatalf("held mail was retried automatically (%d sends)", tr.count())
+			}
+		})
+	}
+}
+
+func TestCancelRefusesSendingAndUnsentCountsSending(t *testing.T) {
+	c, _, _ := courier(t)
+	id := queue(t, c, "unterwegs")
+	if err := c.Box.Claim(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Box.Cancel(id); err == nil {
+		t.Fatal("Cancel must refuse a row in sending state")
+	}
+	if n, err := c.Box.Unsent("primary"); err != nil || n != 1 {
+		t.Fatalf("Unsent = %d (%v), want 1 for sending row", n, err)
 	}
 }

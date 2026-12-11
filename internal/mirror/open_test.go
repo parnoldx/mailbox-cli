@@ -1,8 +1,10 @@
 package mirror
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -97,5 +99,60 @@ func TestAMirrorThatCannotBeReadIsNotDeleted(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("Open deleted a mirror it could not read: %v", err)
+	}
+}
+
+func TestConcurrentWriteTransactionsNeverFailBusy(t *testing.T) {
+	m, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	const workers = 8
+	const perWorker = 10
+	errs := make(chan error, workers*perWorker)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < perWorker; i++ {
+				tx, err := m.Begin("primary")
+				if err != nil {
+					errs <- err
+					return
+				}
+				id, _, err := tx.UpsertMessage(Message{
+					Key:     fmt.Sprintf("msg-%d-%d@example.com", w, i),
+					Subject: "concurrent",
+					Date:    time.Date(2026, 8, 30, 9, 0, 0, 0, time.UTC),
+				})
+				if err != nil {
+					tx.Rollback()
+					errs <- err
+					return
+				}
+				if err := tx.PutPlacement(Placement{
+					Folder: "INBOX", UID: uint32(w*100 + i + 1), MessageID: id,
+				}); err != nil {
+					tx.Rollback()
+					errs <- err
+					return
+				}
+				if err := tx.Commit(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent mirror write failed: %v", err)
 	}
 }

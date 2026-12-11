@@ -66,6 +66,8 @@ type Object struct {
 // is not touched here: it belongs to the sync that earned it, and discovery
 // must never reset it.
 func (m *Mirror) PutCollection(c Collection) (int64, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	_, err := m.db.Exec(`
 		INSERT INTO dav_collections (account, kind, url, name, color)
 		VALUES (?, ?, ?, ?, ?)

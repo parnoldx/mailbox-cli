@@ -326,7 +326,13 @@ func (d *Daemon) deliver(ctx context.Context, a *Account, draft compose.Draft, r
 		OutboxID: it.ID, MessageID: it.MessageKey, State: string(it.State),
 		Subject: it.Subject, Recipients: it.Recipients,
 	}
-	if it.State == outbox.Queued || it.State == outbox.Held {
+	if it.State == outbox.Held {
+		resp.Code = "api"
+		resp.Error = fmt.Sprintf("delivery uncertain: %s\nit is held in the outbox as #%d: run `mailbox outbox retry %d` or `mailbox outbox cancel %d`", it.LastError, it.ID, it.ID, it.ID)
+		resp.Data = out
+		return resp
+	}
+	if it.State == outbox.Queued {
 		resp.Code = "api"
 		resp.Error = fmt.Sprintf("not sent: %s\nit is in the outbox as #%d and will be retried", it.LastError, it.ID)
 		resp.Data = out

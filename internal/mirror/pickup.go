@@ -32,8 +32,8 @@ func (m *Mirror) Pickups(account string) ([]PickupRef, error) {
 	rows, err := m.db.Query(`
 		SELECT p.folder, p.uid, p.message_id, m.subject, p.internaldate, m.date
 		  FROM placements p JOIN messages m ON m.id = p.message_id
-		 WHERE p.account = ? AND p.flags LIKE ?
-		 ORDER BY COALESCE(p.internaldate, m.date)`, account, "%"+pickup.Keyword+"%")
+		 WHERE p.account = ? AND instr(' ' || p.flags || ' ', ' ' || ? || ' ') > 0
+		 ORDER BY COALESCE(p.internaldate, m.date)`, account, pickup.Keyword)
 	if err != nil {
 		return nil, err
 	}

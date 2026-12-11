@@ -12,6 +12,8 @@ package mirror
 // dropped with its objects; PutCollection is an upsert with no delete beside
 // it, so a calendar removed on the server stayed in the Mirror forever.
 func (m *Mirror) ForgetCollection(account, url string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	tx, err := m.db.Begin()
 	if err != nil {
 		return err
@@ -38,6 +40,8 @@ func (m *Mirror) ForgetCollection(account, url string) error {
 // into Trash with its folder) leaves the Mirror here instead of haunting
 // search as a ghost.
 func (m *Mirror) ForgetFolder(account, folder string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	tx, err := m.db.Begin()
 	if err != nil {
 		return err
@@ -118,6 +122,8 @@ func (m *Mirror) KeepFolders(account string, keep []string) error {
 }
 
 func (m *Mirror) ForgetAccount(account string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	tx, err := m.db.Begin()
 	if err != nil {
 		return err

@@ -47,3 +47,55 @@ func TestAPickupWithAnUnreadableInstantIsAnErrorNotAnExpiry(t *testing.T) {
 		t.Fatal("an unparseable instant read as a zero time; the mail would be binned")
 	}
 }
+
+func TestFlagQueriesMatchExactTokensNotWildcardsOrSubstrings(t *testing.T) {
+	m, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	tx, err := m.Begin("primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, _, err := tx.UpsertMessage(Message{Key: "m1@example.com", Subject: "tax_2026", Date: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, _, err := tx.UpsertMessage(Message{Key: "m2@example.com", Subject: "taxX2026", Date: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutPlacement(Placement{
+		Folder: "INBOX", UID: 1, MessageID: id1,
+		Flags: []string{"tax_2026", pickup.Keyword}, InternalDate: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutPlacement(Placement{
+		Folder: "INBOX", UID: 2, MessageID: id2,
+		Flags: []string{"taxX2026", pickup.Keyword + "-keep"}, InternalDate: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := m.Labelled("primary", "tax_2026", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].UID != 1 {
+		t.Fatalf("Labelled(tax_2026) = %+v, want only UID 1", rows)
+	}
+
+	pickups, err := m.Pickups("primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pickups) != 1 || pickups[0].UID != 1 {
+		t.Fatalf("Pickups = %+v, want only UID 1 (must not match $pickup-keep)", pickups)
+	}
+}

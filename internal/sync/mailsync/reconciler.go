@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"mailbox/internal/htmlmd"
 	"mailbox/internal/mirror"
@@ -13,6 +14,7 @@ import (
 // Reconciler brings one account's folders in the Mirror up to date. It is the
 // only writer of mirrored mail state.
 type Reconciler struct {
+	mu      sync.Mutex
 	Account string
 	Mirror  *mirror.Mirror
 	Driver  Driver
@@ -78,6 +80,9 @@ func (r *Reconciler) Resume(ctx context.Context) error {
 
 // Sync runs one cycle for one folder.
 func (r *Reconciler) Sync(ctx context.Context, folder string) (Outcome, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	statuses, err := r.Driver.Status(ctx, []string{folder})
 	if err != nil {
 		return Outcome{}, fmt.Errorf("status: %w", err)
@@ -99,6 +104,9 @@ func (r *Reconciler) Sync(ctx context.Context, folder string) (Outcome, error) {
 // Behind on one folder and current on the rest; the alternative is one bad
 // folder freezing the whole Account.
 func (r *Reconciler) SyncAll(ctx context.Context, folders []string) (map[string]Outcome, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	statuses, err := r.Driver.Status(ctx, folders)
 	if err != nil {
 		return nil, fmt.Errorf("status: %w", err)
@@ -193,6 +201,17 @@ func (r *Reconciler) resync(ctx context.Context, folder string, remote FolderSta
 		return out, fmt.Errorf("fetch envelopes: %w", err)
 	}
 
+	// Compute missing bodies and pull them over the network BEFORE opening the
+	// SQLite write transaction so concurrent readers/writers never stall on I/O.
+	wantBodies, err := r.bodiesNeeded(folder, envs, true)
+	if err != nil {
+		return out, err
+	}
+	bodies, err := r.downloadBodies(ctx, folder, wantBodies)
+	if err != nil {
+		return out, err
+	}
+
 	tx, err := r.Mirror.Begin(r.Account)
 	if err != nil {
 		return out, err
@@ -203,13 +222,13 @@ func (r *Reconciler) resync(ctx context.Context, folder string, remote FolderSta
 		return out, err
 	}
 
-	wantBodies, ids, err := r.place(tx, folder, envs, &out)
+	placedMissing, ids, err := r.place(tx, folder, envs, &out)
 	if err != nil {
 		return out, err
 	}
-	out.NewMessages = len(wantBodies)
+	out.NewMessages = len(placedMissing)
 
-	if err := r.fetchBodies(ctx, tx, folder, wantBodies, ids, &out); err != nil {
+	if err := r.applyBodies(tx, bodies, ids, &out); err != nil {
 		return out, err
 	}
 	if err := r.finish(tx, folder, remote); err != nil {
@@ -287,6 +306,21 @@ func (r *Reconciler) incremental(ctx context.Context, folder string, local mirro
 		}
 	}
 
+	// Read pre-cycle UIDs and fetch any missing bodies BEFORE opening the
+	// SQLite write transaction so network I/O never holds the write lock.
+	had, err := r.Mirror.UIDs(r.Account, folder)
+	if err != nil {
+		return out, err
+	}
+	wantBodies, err := r.bodiesNeeded(folder, envs, false)
+	if err != nil {
+		return out, err
+	}
+	bodies, err := r.downloadBodies(ctx, folder, wantBodies)
+	if err != nil {
+		return out, err
+	}
+
 	tx, err := r.Mirror.Begin(r.Account)
 	if err != nil {
 		return out, err
@@ -313,7 +347,7 @@ func (r *Reconciler) incremental(ctx context.Context, folder string, local mirro
 		out.FlagsChanged++
 	}
 
-	wantBodies, ids, err := r.place(tx, folder, envs, &out)
+	_, ids, err := r.place(tx, folder, envs, &out)
 	if err != nil {
 		return out, err
 	}
@@ -323,13 +357,7 @@ func (r *Reconciler) incremental(ctx context.Context, folder string, local mirro
 	// Mirror already holds a Placement for is the write-through path's own move
 	// landing back through sync: Writer.Move commits the new Placement before
 	// this cycle ever runs, so re-observing it is not fresh activity and must
-	// not pull a set-aside conversation back to the Inbox. UIDs() reads
-	// committed state, so it sees the pre-cycle Placements and not the ones
-	// place() just wrote into this transaction.
-	had, err := r.Mirror.UIDs(r.Account, folder)
-	if err != nil {
-		return out, err
-	}
+	// not pull a set-aside conversation back to the Inbox.
 	known := make(map[uint32]bool, len(had))
 	for _, u := range had {
 		known[u] = true
@@ -351,16 +379,12 @@ func (r *Reconciler) incremental(ctx context.Context, folder string, local mirro
 	}
 	sort.Slice(out.NewThreads, func(i, j int) bool { return out.NewThreads[i] < out.NewThreads[j] })
 
-	if err := r.fetchBodies(ctx, tx, folder, wantBodies, ids, &out); err != nil {
+	if err := r.applyBodies(tx, bodies, ids, &out); err != nil {
 		return out, err
 	}
 
 	if plan.ExpungeDiff {
-		localUIDs, err := r.Mirror.UIDs(r.Account, folder)
-		if err != nil {
-			return out, err
-		}
-		// The uids we just added are in the transaction, not yet in that read.
+		localUIDs := append([]uint32(nil), had...)
 		localUIDs = append(localUIDs, newUIDs...)
 		sort.Slice(localUIDs, func(i, j int) bool { return localUIDs[i] < localUIDs[j] })
 		gone := diffUIDs(localUIDs, remoteUIDs)
@@ -421,15 +445,64 @@ func (r *Reconciler) place(tx *mirror.Tx, folder string, envs []Envelope, out *O
 	return wantBodies, ids, nil
 }
 
-func (r *Reconciler) fetchBodies(ctx context.Context, tx *mirror.Tx, folder string, uids []uint32, ids map[uint32]int64, out *Outcome) error {
+type preparedBody struct {
+	Body   Body
+	Search string
+}
+
+// bodiesNeeded decides which envelopes do not yet have a mirrored body in the
+// Mirror. When droppingFolder is true (resync), pre-existing placements in
+// folder are about to be dropped, so only duplicates within envs collide.
+func (r *Reconciler) bodiesNeeded(folder string, envs []Envelope, droppingFolder bool) ([]uint32, error) {
+	var want []uint32
+	seenMsgID := map[string]bool{}
+	for _, e := range envs {
+		key := messageOf(e, folder).Key
+		hasBody, other, err := r.Mirror.BodyStatus(r.Account, key, folder, e.UID)
+		if err != nil {
+			return nil, err
+		}
+		if e.MessageID != "" {
+			taken := seenMsgID[e.MessageID] || (!droppingFolder && other)
+			seenMsgID[e.MessageID] = true
+			if taken {
+				hasBody, _, err = r.Mirror.BodyStatus(r.Account, syntheticKey(folder, e.UID), folder, e.UID)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if !hasBody {
+			want = append(want, e.UID)
+		}
+	}
+	return want, nil
+}
+
+func (r *Reconciler) downloadBodies(ctx context.Context, folder string, uids []uint32) ([]preparedBody, error) {
 	if len(uids) == 0 {
-		return nil
+		return nil, nil
 	}
 	bodies, err := r.Driver.FetchBodies(ctx, folder, uids)
 	if err != nil {
-		return fmt.Errorf("fetch bodies: %w", err)
+		return nil, fmt.Errorf("fetch bodies: %w", err)
 	}
+	out := make([]preparedBody, 0, len(bodies))
 	for _, b := range bodies {
+		var search string
+		if !b.Oversize {
+			b.Plain = StripForwarderHeader(b.Plain)
+			b.HTML = StripForwarderHeader(b.HTML)
+			search = searchText(b)
+		}
+		out = append(out, preparedBody{Body: b, Search: search})
+	}
+	return out, nil
+}
+
+func (r *Reconciler) applyBodies(tx *mirror.Tx, bodies []preparedBody, ids map[uint32]int64, out *Outcome) error {
+	for _, pb := range bodies {
+		b := pb.Body
 		id, ok := ids[b.UID]
 		if !ok {
 			continue
@@ -443,9 +516,7 @@ func (r *Reconciler) fetchBodies(ctx context.Context, tx *mirror.Tx, folder stri
 			}
 			continue
 		}
-		b.Plain = StripForwarderHeader(b.Plain)
-		b.HTML = StripForwarderHeader(b.HTML)
-		if err := tx.SetBody(id, b.Plain, b.HTML, searchText(b)); err != nil {
+		if err := tx.SetBody(id, b.Plain, b.HTML, pb.Search); err != nil {
 			return err
 		}
 		if err := tx.PutParts(id, partsOf(b)); err != nil {

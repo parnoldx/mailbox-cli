@@ -80,6 +80,10 @@ type Driver struct {
 // if a real account ever outgrows half an hour.
 var cmdCap = 30 * time.Minute
 
+// logoutCap bounds polite LOGOUT on teardown so a dead or silent server never
+// stalls shutdown or Watch reconnects for cmdCap (30 minutes).
+var logoutCap = 5 * time.Second
+
 // runCapped runs fn against the connection and gives up after cmdCap by
 // closing it, which is what unblocks the parked command and lets the goroutine
 // drain. The caller is expected to redial on the error.
@@ -159,6 +163,14 @@ func (d *Driver) onWork(folder string, fn func(*imapclient.Client) error) error 
 	d.workMu.Lock()
 	defer d.workMu.Unlock()
 
+	if d.work == nil || d.workConn == nil {
+		c, conn, err := d.connect(nil)
+		if err != nil {
+			return err
+		}
+		d.work, d.workConn = c, conn
+	}
+
 	err := runCapped(d.workConn, func() error { return d.tryWork(folder, fn) })
 	if err == nil {
 		return nil
@@ -174,7 +186,9 @@ func (d *Driver) onWork(folder string, fn func(*imapclient.Client) error) error 
 	if rerr != nil {
 		return fmt.Errorf("reconnect after %v: %w", err, rerr)
 	}
-	_ = d.work.Close()
+	if d.work != nil {
+		_ = d.work.Close()
+	}
 	d.work, d.workConn = c, conn
 	return runCapped(d.workConn, func() error { return d.tryWork(folder, fn) })
 }
@@ -197,6 +211,14 @@ func (d *Driver) onWorkOnce(folder string, fn func(*imapclient.Client) error) er
 	d.workMu.Lock()
 	defer d.workMu.Unlock()
 
+	if d.work == nil || d.workConn == nil {
+		c, conn, err := d.connect(nil)
+		if err != nil {
+			return err
+		}
+		d.work, d.workConn = c, conn
+	}
+
 	var ran bool
 	err := runCapped(d.workConn, func() error {
 		if err := d.selectFolder(folder); err != nil {
@@ -212,7 +234,9 @@ func (d *Driver) onWorkOnce(folder string, fn func(*imapclient.Client) error) er
 	if rerr != nil {
 		return fmt.Errorf("reconnect after %v: %w", err, rerr)
 	}
-	_ = d.work.Close()
+	if d.work != nil {
+		_ = d.work.Close()
+	}
 	d.work, d.workConn = c, conn
 	return runCapped(d.workConn, func() error { return d.tryWork(folder, fn) })
 }
@@ -235,14 +259,14 @@ func (d *Driver) onCtl(fn func(*imapclient.Client) error) error {
 	return runCapped(d.ctlConn, func() error { return fn(d.ctl) })
 }
 
-// logoutCapped logs c out, bounded like any other command: a server that has
-// gone silent must not park a shutdown or a Watch teardown forever.
+// logoutCapped logs c out, bounded to a short timeout: a server that has gone
+// silent must not park a shutdown or a Watch teardown for cmdCap.
 func logoutCapped(c *imapclient.Client) {
 	done := make(chan error, 1)
 	go func() { done <- c.Logout().Wait() }()
 	select {
 	case <-done:
-	case <-time.After(cmdCap):
+	case <-time.After(logoutCap):
 	}
 	_ = c.Close()
 }
@@ -717,21 +741,38 @@ func (d *Driver) Append(ctx context.Context, folder string, flags []string, raw 
 	d.workMu.Lock()
 	defer d.workMu.Unlock()
 
+	if d.work == nil || d.workConn == nil {
+		c, conn, err := d.connect(nil)
+		if err != nil {
+			return 0, err
+		}
+		d.work, d.workConn = c, conn
+	}
+
 	var uid uint32
+	c := d.work
 	err := runCapped(d.workConn, func() error {
 		var err error
-		uid, err = d.append(folder, flags, raw)
+		uid, err = d.append(c, folder, flags, raw)
 		return err
 	})
+	if err != nil {
+		// Any APPEND failure leaves the work connection in an uncertain or
+		// closed state; drop it so the next call dials fresh instead of reusing
+		// a dead socket or wedged command encoder.
+		_ = c.Close()
+		d.work, d.workConn = nil, nil
+	}
 	return uid, err
 }
 
-func (d *Driver) append(folder string, flags []string, raw []byte) (uint32, error) {
-
-	cmd := d.work.Append(folder, int64(len(raw)), &imap.AppendOptions{
+func (d *Driver) append(c *imapclient.Client, folder string, flags []string, raw []byte) (uint32, error) {
+	cmd := c.Append(folder, int64(len(raw)), &imap.AppendOptions{
 		Flags: imapFlags(flags), Time: time.Now(),
 	})
 	if _, err := cmd.Write(raw); err != nil {
+		// Always close the AppendCommand so go-imap/v2 releases encMutex.
+		_ = cmd.Close()
 		return 0, fmt.Errorf("append to %s: %w", folder, err)
 	}
 	if err := cmd.Close(); err != nil {
@@ -1089,7 +1130,7 @@ func (d *Driver) Watch(ctx context.Context, folder string, events chan<- mailsyn
 	// The watcher's socket is deliberately not capped (capConn): IDLE sits
 	// idle for hours by design, and its dead-connection detection is the
 	// "ended" channel below.
-	c, _, err := d.connect(&imapclient.Options{
+	c, conn, err := d.connect(&imapclient.Options{
 		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 			// Any unsolicited word from the server means "run a cycle". The
 			// sequence numbers go-imap reports here would need a seq->uid map
@@ -1102,13 +1143,30 @@ func (d *Driver) Watch(ctx context.Context, folder string, events chan<- mailsyn
 	if err != nil {
 		return err
 	}
+	// Close the underlying socket on ctx cancellation so Select, Idle, and
+	// deferred idle.Close() never deadlock against a silent or half-open server.
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stopWatch:
+		}
+	}()
+	defer close(stopWatch)
 	defer func() { logoutCapped(c) }()
 
 	if _, err := c.Select(folder, &imap.SelectOptions{CondStore: d.condStore}).Wait(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("select %s: %w", folder, err)
 	}
 	idle, err := c.Idle()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("idle: %w", err)
 	}
 	defer func() { _ = idle.Close() }()

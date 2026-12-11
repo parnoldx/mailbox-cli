@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -99,10 +100,22 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_state ON outbox(state, id);
 `
 
+func dsn(path string) string {
+	u := url.URL{Scheme: "file", Path: path}
+	return u.String() + "?_pragma=busy_timeout(5000)"
+}
+
 // Open opens the Outbox, creating it if it is not there.
 func Open(path string) (*Outbox, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(wal)&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
+		return nil, err
+	}
+	// Outbox is a small local queue; one connection avoids SQLITE_BUSY
+	// write-upgrade deadlocks under concurrent Enqueue/Claim/Drain calls.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		db.Close()
 		return nil, err
 	}
 	var version int
@@ -112,14 +125,26 @@ func Open(path string) (*Outbox, error) {
 		return &Outbox{db: db, path: path}, nil
 	case err == nil && version == 1 && schemaVersion == 2:
 		// Never deleted, so this is where a migration goes: schema 2 only adds
-		// a "send later" instant, nothing existing changes meaning.
-		if _, aerr := db.Exec(`ALTER TABLE outbox ADD COLUMN not_before TEXT`); aerr != nil {
+		// a "send later" instant, nothing existing changes meaning. Wrap in a
+		// transaction so a crash cannot leave not_before added at version 1.
+		tx, terr := db.Begin()
+		if terr != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate outbox %s to schema 2: %w", path, terr)
+		}
+		if _, aerr := tx.Exec(`ALTER TABLE outbox ADD COLUMN not_before TEXT`); aerr != nil {
+			_ = tx.Rollback()
 			db.Close()
 			return nil, fmt.Errorf("migrate outbox %s to schema 2: %w", path, aerr)
 		}
-		if _, aerr := db.Exec(`UPDATE meta SET value = ? WHERE key = 'schema_version'`, schemaVersion); aerr != nil {
+		if _, aerr := tx.Exec(`UPDATE meta SET value = ? WHERE key = 'schema_version'`, schemaVersion); aerr != nil {
+			_ = tx.Rollback()
 			db.Close()
 			return nil, fmt.Errorf("migrate outbox %s to schema 2: %w", path, aerr)
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate outbox %s to schema 2: %w", path, cerr)
 		}
 		return &Outbox{db: db, path: path}, nil
 	case err == nil:
@@ -193,8 +218,18 @@ func (o *Outbox) Requeue(id int64, cause error) error {
 	if cause != nil {
 		msg = cause.Error()
 	}
-	_, err := o.db.Exec(`UPDATE outbox SET state = 'queued', last_error = ? WHERE id = ?`, msg, id)
-	return err
+	return o.moveArgs(id, []State{Sending}, `UPDATE outbox SET state = 'queued', last_error = ? WHERE id = ?`, msg)
+}
+
+// Hold marks a mail whose delivery outcome is ambiguous (timeout, EOF, or
+// cancellation mid-send) as held so it is never automatically sent twice
+// (ADR-0017).
+func (o *Outbox) Hold(id int64, cause error) error {
+	msg := "delivery outcome unknown; it may have been delivered"
+	if cause != nil {
+		msg = cause.Error() + " (delivery outcome unknown; it may have been delivered)"
+	}
+	return o.moveArgs(id, []State{Sending}, `UPDATE outbox SET state = 'held', last_error = ? WHERE id = ?`, msg)
 }
 
 // NoteError records a failure that did not change the state, such as a copy
@@ -259,18 +294,29 @@ func (o *Outbox) Retry(id int64) error {
 	return o.move(id, []State{Held, Queued}, `UPDATE outbox SET state = 'queued', last_error = '' WHERE id = ?`)
 }
 
-// Cancel drops a mail that has not been sent. One that has cannot be recalled,
-// and saying so is more use than deleting the record of it.
+// Cancel drops a mail that has not been sent. One that is currently in-flight
+// or already sent cannot be recalled, and saying so is more use than deleting
+// the record of it.
 func (o *Outbox) Cancel(id int64) error {
+	res, err := o.db.Exec(`DELETE FROM outbox WHERE id = ? AND state IN ('queued', 'held')`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 1 {
+		return nil
+	}
 	it, err := o.Get(id)
 	if err != nil {
 		return err
 	}
-	if it.State == Sent || it.State == Filed {
-		return fmt.Errorf("#%d was already sent: it cannot be cancelled", id)
+	if it.State == Sending {
+		return fmt.Errorf("#%d is currently being sent: it cannot be cancelled", id)
 	}
-	_, err = o.db.Exec(`DELETE FROM outbox WHERE id = ?`, id)
-	return err
+	return fmt.Errorf("#%d was already sent: it cannot be cancelled", id)
 }
 
 // Get reads one row.
@@ -298,39 +344,52 @@ func (o *Outbox) byState(s State) ([]Item, error) {
 	return o.query(`WHERE state = ? AND (not_before IS NULL OR not_before <= ?) ORDER BY id`, string(s), now())
 }
 
-// Unsent counts one account's queued, sent and held mail, however old. A
-// limit here would make an account whose mail is older than the newest few
+// Unsent counts one account's queued, sending, sent and held mail, however old.
+// A limit here would make an account whose mail is older than the newest few
 // rows look empty, and empty is the signal that it is safe to drop the
 // account (ADR-0013: the Outbox is the only copy of that mail).
 func (o *Outbox) Unsent(account string) (int, error) {
 	var n int
 	err := o.db.QueryRow(`SELECT count(*) FROM outbox
-		WHERE account = ? AND state IN ('queued', 'sent', 'held')`, account).Scan(&n)
+		WHERE account = ? AND state IN ('queued', 'sending', 'sent', 'held')`, account).Scan(&n)
 	return n, err
 }
 
-// move applies a state transition, refusing one that does not start where it
-// says it does. A queue whose states are only advisory is not a queue.
+// move applies a state transition atomically, refusing one that does not start
+// where it says it does. A queue whose states are only advisory is not a queue.
 func (o *Outbox) move(id int64, from []State, stmt string) error {
+	return o.moveArgs(id, from, stmt)
+}
+
+func (o *Outbox) moveArgs(id int64, from []State, stmt string, prefixArgs ...any) error {
+	placeholders := make([]string, len(from))
+	args := make([]any, 0, len(prefixArgs)+1+len(from))
+	args = append(args, prefixArgs...)
+	args = append(args, id)
+	for i, f := range from {
+		placeholders[i] = "?"
+		args = append(args, string(f))
+	}
+	res, err := o.db.Exec(stmt+" AND state IN ("+strings.Join(placeholders, ",")+")", args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 1 {
+		return nil
+	}
 	it, err := o.Get(id)
 	if err != nil {
 		return err
 	}
-	ok := false
+	want := make([]string, 0, len(from))
 	for _, f := range from {
-		if it.State == f {
-			ok = true
-		}
+		want = append(want, string(f))
 	}
-	if !ok {
-		want := make([]string, 0, len(from))
-		for _, f := range from {
-			want = append(want, string(f))
-		}
-		return fmt.Errorf("#%d is %s, not %s", id, it.State, strings.Join(want, " or "))
-	}
-	_, err = o.db.Exec(stmt, id)
-	return err
+	return fmt.Errorf("#%d is %s, not %s", id, it.State, strings.Join(want, " or "))
 }
 
 func (o *Outbox) query(where string, args ...any) ([]Item, error) {

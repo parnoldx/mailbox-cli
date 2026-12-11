@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"mailbox/internal/bubble"
@@ -21,6 +22,8 @@ type Intent struct {
 // outside the apply transaction on purpose: it has to survive the crash that
 // the transaction rolls back (ADR-0015).
 func (m *Mirror) WriteIntent(account, folder, intent string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	_, err := m.db.Exec(`
 		INSERT INTO sync_journal (account, folder, intent, started_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT (account, folder) DO UPDATE SET intent = excluded.intent, started_at = excluded.started_at`,
@@ -56,22 +59,40 @@ func (m *Mirror) Intents(account string) ([]Intent, error) {
 type Tx struct {
 	tx      *sql.Tx
 	account string
+	unlock  func()
+	once    sync.Once
 }
 
-// Begin starts an apply transaction for an account.
+func (t *Tx) release() {
+	if t.unlock != nil {
+		t.once.Do(t.unlock)
+	}
+}
+
+// Begin starts a serialized write transaction for an account. Callers must not
+// hold a Tx across network I/O.
 func (m *Mirror) Begin(account string) (*Tx, error) {
+	m.writeMu.Lock()
 	tx, err := m.db.Begin()
 	if err != nil {
+		m.writeMu.Unlock()
 		return nil, err
 	}
-	return &Tx{tx: tx, account: account}, nil
+	return &Tx{tx: tx, account: account, unlock: m.writeMu.Unlock}, nil
 }
 
 // Rollback abandons the transaction. Safe to call after Commit.
-func (t *Tx) Rollback() { _ = t.tx.Rollback() }
+func (t *Tx) Rollback() {
+	_ = t.tx.Rollback()
+	t.release()
+}
 
 // Commit applies everything the step learnt.
-func (t *Tx) Commit() error { return t.tx.Commit() }
+func (t *Tx) Commit() error {
+	err := t.tx.Commit()
+	t.release()
+	return err
+}
 
 // DropPlacements removes every placement in a folder, leaving the Messages
 // behind. This is what a UIDVALIDITY change does: the uids are meaningless now,

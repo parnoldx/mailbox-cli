@@ -9,6 +9,8 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	"github.com/emersion/go-sasl"
@@ -25,7 +27,8 @@ type Config struct {
 
 // Sender submits mail.
 type Sender struct {
-	cfg Config
+	cfg       Config
+	tlsConfig *tls.Config // test hook for local self-signed TLS servers
 }
 
 // New returns a Sender. Nothing is dialled until something is sent.
@@ -39,7 +42,7 @@ func (s *Sender) Send(ctx context.Context, from string, to []string, raw []byte)
 	if len(to) == 0 {
 		return fmt.Errorf("no recipients")
 	}
-	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
+	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
 	c, err := s.dial(addr)
 	if err != nil {
 		return err
@@ -53,13 +56,11 @@ func (s *Sender) Send(ctx context.Context, from string, to []string, raw []byte)
 	if err := c.SendMail(from, to, bytes.NewReader(raw)); err != nil {
 		return fmt.Errorf("smtp send: %w", err)
 	}
-	// QUIT is what turns "the server read our data" into "the server took
-	// responsibility for it". A dropped connection before this is a mail that
-	// may or may not exist, which is exactly the state the Outbox refuses to
-	// guess about.
-	if err := c.Quit(); err != nil {
-		return fmt.Errorf("smtp quit: %w", err)
-	}
+	// RFC 5321: SendMail already waited for the server's 250 OK to DATA, which
+	// is the commit point where the server takes responsibility for delivery.
+	// QUIT is polite teardown only; failing Send on a QUIT error would make the
+	// Outbox requeue and send an already-accepted mail a second time.
+	_ = c.Quit()
 	return nil
 }
 
@@ -68,6 +69,9 @@ func (s *Sender) Send(ctx context.Context, from string, to []string, raw []byte)
 // Neither ever runs in the clear: the password goes over this connection.
 func (s *Sender) dial(addr string) (*smtp.Client, error) {
 	cfg := &tls.Config{ServerName: s.cfg.Host}
+	if s.tlsConfig != nil {
+		cfg = s.tlsConfig.Clone()
+	}
 	var c *smtp.Client
 	var err error
 	if s.cfg.Port == 587 {
@@ -87,7 +91,7 @@ func (s *Sender) dial(addr string) (*smtp.Client, error) {
 // password to disk: a password that works for IMAP and not for submission is a
 // failure that would otherwise surface at the worst moment, on the first send.
 func (s *Sender) Check(ctx context.Context) error {
-	c, err := s.dial(fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port))
+	c, err := s.dial(net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port)))
 	if err != nil {
 		return err
 	}

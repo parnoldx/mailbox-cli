@@ -2,8 +2,12 @@ package outbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"sync"
 )
 
 // Transport hands a mail to a submission server. It is an interface so the
@@ -27,6 +31,7 @@ type Filer interface {
 // worst case is a second copy in Sent, and the state machine only lets it run
 // against a mail that has already been sent.
 type Courier struct {
+	mu        sync.Mutex
 	Box       *Outbox
 	Transport Transport
 	Filer     Filer
@@ -39,10 +44,26 @@ type Courier struct {
 	Log     *log.Logger
 }
 
+// isAmbiguousSendError reports whether a Transport.Send failure leaves
+// delivery uncertain (timeout, EOF, or context cancellation). Those must be
+// held rather than requeued so an already-accepted mail is never sent twice
+// (ADR-0017).
+func isAmbiguousSendError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // Deliver sends one queued mail and files its copy. The Item it returns is the
-// row as it now stands, whether that is filed, sent-but-unfiled, or back in the
-// queue with the reason.
+// row as it now stands, whether that is filed, sent-but-unfiled, held, or back
+// in the queue with the reason.
 func (c *Courier) Deliver(ctx context.Context, id int64) (Item, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	it, err := c.Box.Get(id)
 	if err != nil {
 		return Item{}, err
@@ -53,9 +74,15 @@ func (c *Courier) Deliver(ctx context.Context, id int64) (Item, error) {
 			return it, err
 		}
 		if err := c.Transport.Send(ctx, it.From, it.Recipients, it.Raw); err != nil {
-			// SMTP said no, so it was not accepted and may be tried again.
-			if rerr := c.Box.Requeue(id, err); rerr != nil {
-				return it, rerr
+			if isAmbiguousSendError(err) {
+				if herr := c.Box.Hold(id, err); herr != nil {
+					return it, herr
+				}
+			} else {
+				// Server explicitly refused before acceptance: safe to retry.
+				if rerr := c.Box.Requeue(id, err); rerr != nil {
+					return it, rerr
+				}
 			}
 			return c.Box.Get(id)
 		}
@@ -91,6 +118,12 @@ func (c *Courier) file(ctx context.Context, id int64) (Item, error) {
 		return c.Box.Get(id)
 	}
 	if c.SentBox == "" || c.Filer == nil {
+		if c.SentBox == "" {
+			if err := c.Box.MarkFiled(id, "", 0); err != nil {
+				return it, err
+			}
+			return c.Box.Get(id)
+		}
 		return it, nil
 	}
 	uid, err := c.Filer.Append(ctx, c.SentBox, []string{`\Seen`}, it.Raw)

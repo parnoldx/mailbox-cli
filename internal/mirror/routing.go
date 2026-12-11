@@ -30,6 +30,8 @@ type RoutingScript struct {
 // the decisions read out of it. Both in one transaction, because a projection
 // that disagrees with the record it came from is worse than no projection.
 func (m *Mirror) PutRouting(account, name, raw string, active bool, routes []Route) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	tx, err := m.db.Begin()
 	if err != nil {
 		return err
