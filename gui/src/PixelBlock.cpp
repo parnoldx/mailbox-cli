@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QTimer>
 #include <QWebEngineProfile>
+#include <QtWebEngineQuick/QQuickWebEngineProfile>
 
 PixelBlock::PixelBlock(QObject *parent)
     : QWebEngineUrlRequestInterceptor(parent)
@@ -12,8 +13,12 @@ PixelBlock::PixelBlock(QObject *parent)
     // before our destructor runs (the app deletes us after WebEngine teardown).
     // Uninstall while Chromium is still alive.
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
-        m_armed = false;
-        QWebEngineProfile::defaultProfile()->setUrlRequestInterceptor(nullptr);
+        if (m_profile)
+            m_profile->setUrlRequestInterceptor(nullptr);
+        if (m_armed) {
+            m_armed = false;
+            QWebEngineProfile::defaultProfile()->setUrlRequestInterceptor(nullptr);
+        }
     });
 
     // Pure analytics / open-tracking hosts. Kept deliberately tight so that a
@@ -50,12 +55,27 @@ PixelBlock::~PixelBlock()
 {
     // Fallback only: aboutToQuit already disarmed us while the profile was
     // still alive. Reaching here with m_armed set means quit never ran.
+    if (m_profile)
+        m_profile->setUrlRequestInterceptor(nullptr);
     if (m_armed)
         QWebEngineProfile::defaultProfile()->setUrlRequestInterceptor(nullptr);
 }
 
+QQuickWebEngineProfile *PixelBlock::mailProfile()
+{
+    if (!m_profile) {
+        m_profile = new QQuickWebEngineProfile(this);
+        m_profile->setOffTheRecord(true);
+        m_profile->setHttpCacheType(QQuickWebEngineProfile::MemoryHttpCache);
+        m_profile->setPersistentCookiesPolicy(QQuickWebEngineProfile::NoPersistentCookies);
+        m_profile->setUrlRequestInterceptor(this);
+    }
+    return m_profile;
+}
+
 void PixelBlock::arm()
 {
+    mailProfile();
     if (m_armed)
         return;
     m_armed = true;
@@ -73,25 +93,62 @@ void PixelBlock::reset()
 void PixelBlock::interceptRequest(QWebEngineUrlRequestInfo &info)
 {
     const QUrl url = info.requestUrl();
-    const QString scheme = url.scheme();
+    const QString scheme = url.scheme().toLower();
 
-    // The message's own content and local resources are always fine.
-    if (scheme == "data" || scheme == "qrc" || scheme == "file" || scheme == "about")
+    // The message's own content and bundled resources are always fine.
+    if (scheme == "data" || scheme == "qrc" || scheme == "about")
         return;
 
     const auto type = info.resourceType();
-    const bool subresource =
-        type == QWebEngineUrlRequestInfo::ResourceTypeImage ||
-        type == QWebEngineUrlRequestInfo::ResourceTypePing ||
-        type == QWebEngineUrlRequestInfo::ResourceTypeXhr ||
-        type == QWebEngineUrlRequestInfo::ResourceTypeMedia ||
-        type == QWebEngineUrlRequestInfo::ResourceTypeScript ||
-        type == QWebEngineUrlRequestInfo::ResourceTypeFontResource;
-
-    if (!subresource)
+    // Main-frame navigations (clicks, dropped files, feed: actions) are
+    // strictly gated in each WebEngineView's onNavigationRequested handler.
+    if (type == QWebEngineUrlRequestInfo::ResourceTypeMainFrame)
         return;
 
-    const QString host = url.host();
+    // Never allow untrusted email HTML to load local files as subresources.
+    if (scheme == "file") {
+        info.block(true);
+        return;
+    }
+
+    // Active, framing, worker, and background network subresources have no
+    // legitimate role in rendering email and can bypass CSP or leak opens.
+    const bool alwaysBlock =
+        type == QWebEngineUrlRequestInfo::ResourceTypeSubFrame ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeScript ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeXhr ||
+        type == QWebEngineUrlRequestInfo::ResourceTypePing ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeObject ||
+        type == QWebEngineUrlRequestInfo::ResourceTypePluginResource ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeWorker ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeSharedWorker ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeServiceWorker ||
+        type == QWebEngineUrlRequestInfo::ResourceTypePrefetch ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeCspReport ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeWebSocket ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeNavigationPreloadMainFrame ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeNavigationPreloadSubFrame ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeJson;
+
+    if (alwaysBlock) {
+        info.block(true);
+        ++m_blocked;
+        QTimer::singleShot(0, this, [this] { emit blockedChanged(); });
+        return;
+    }
+
+    const bool checkTrackers =
+        type == QWebEngineUrlRequestInfo::ResourceTypeImage ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeStylesheet ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeMedia ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeFontResource ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeSubResource ||
+        type == QWebEngineUrlRequestInfo::ResourceTypeFavicon;
+
+    if (!checkTrackers)
+        return;
+
+    const QString host = url.host().toLower();
     const QString path = url.path().toLower();
     const QString full = url.toString().toLower();
 
@@ -101,13 +158,6 @@ void PixelBlock::interceptRequest(QWebEngineUrlRequestInfo &info)
     if (!hit)
         for (const QString &p : m_paths)
             if (path.contains(p) || full.contains(p)) { hit = true; break; }
-
-    // Anything that is not an image and comes from off-page is almost never
-    // something a mail needs to render.
-    if (!hit && (type == QWebEngineUrlRequestInfo::ResourceTypePing ||
-                 type == QWebEngineUrlRequestInfo::ResourceTypeXhr ||
-                 type == QWebEngineUrlRequestInfo::ResourceTypeScript))
-        hit = true;
 
     if (hit) {
         info.block(true);

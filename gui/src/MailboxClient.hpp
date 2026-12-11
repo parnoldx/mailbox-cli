@@ -47,10 +47,18 @@ public:
     // Put text on the clipboard, used by click-to-copy recipient addresses.
     Q_INVOKABLE void copyText(const QString &text);
 
-    // Draft a reply with the default agent: runs `pi -p` non-interactively and
-    // hands its stdout back as reply.data.text. One conversation per sessionId,
-    // so a second call with the same id continues the same draft.
-    Q_INVOKABLE void agentDraft(const QString &sessionId, const QString &prompt, const QJSValue &callback);
+    // Cryptographically random hex string for per-render CSP nonces and
+    // WebEngine action tokens.
+    Q_INVOKABLE QString randomHex(int bytes = 16) const;
+
+    // Draft a reply or summary with the default agent: runs `pi -p` with all
+    // tools, extensions, MCP servers, skills, and context files disabled so
+    // untrusted email content cannot trigger tool calls.
+    // styleKind: "" (summary) or "reply" (preloads local mail-style guides into
+    // --system-prompt so pi needs no filesystem access).
+    Q_INVOKABLE void agentDraft(const QString &sessionId, const QString &prompt,
+                                const QJSValue &callback,
+                                const QString &styleKind = QString());
 
 signals:
     void onlineChanged();

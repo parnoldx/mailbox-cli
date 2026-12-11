@@ -17,6 +17,7 @@ Item {
 
     WebEngineView {
         id: blank
+        profile: PixelBlock.mailProfile()
         anchors.fill: parent
         Component.onCompleted: {
             PixelBlock.arm()

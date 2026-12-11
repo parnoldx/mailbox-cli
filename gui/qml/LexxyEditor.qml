@@ -89,13 +89,17 @@ Item {
             ".mailbox-callout-swatch{display:inline-block;inline-size:1em;block-size:1em;border-radius:3px;flex:none;}"
     }
 
+    property string _editorToken: ""
+
     function calloutBootJS() {
+        var tok = JSON.stringify(root._editorToken)
         return [
             "(function(){",
+            "var tok=" + tok + ";",
             // Send from the keyboard: Ctrl/Cmd+Enter navigates to mailbox-send:,
             // which onNavigationRequested turns into the sendRequested signal.
             "document.addEventListener('keydown',function(e){",
-            "if((e.ctrlKey||e.metaKey)&&(e.key==='Enter'||e.key==='Return')){e.preventDefault();window.location='mailbox-send:';}",
+            "if((e.ctrlKey||e.metaKey)&&(e.key==='Enter'||e.key==='Return')){e.preventDefault();window.location='mailbox-send:'+tok;}",
             "},true);",
             // The palette comes from Callouts.js, which is also what
             // internal/htmlmd draws the same three boxes with.
@@ -174,7 +178,7 @@ Item {
             "ai.innerHTML='<svg viewBox=\"0 0 16 16\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M8 1.5l1.4 3.9 3.9 1.4-3.9 1.4L8 12.1 6.6 8.2 2.7 6.8l3.9-1.4z\" fill=\"currentColor\"/><path d=\"M12.6 9.6l.7 1.9 1.9.7-1.9.7-.7 1.9-.7-1.9-1.9-.7 1.9-.7z\" fill=\"currentColor\"/></svg>';",
             "ai.addEventListener('click',function(ev){",
             "ev.preventDefault();ev.stopPropagation();",
-            "window.location='mailbox-ai:draft';",
+            "window.location='mailbox-ai:'+tok;",
             "});",
             "tb.insertBefore(ai,tb.firstChild);",
             "var quote=tb.querySelector('[name=quote]');",
@@ -204,6 +208,7 @@ Item {
 
     function reload() {
         root.loaded = false
+        root._editorToken = Mailbox.randomHex(16)
         web.loadHtml(root.document_(), "about:blank")
     }
 
@@ -260,6 +265,7 @@ Item {
 
     WebEngineView {
         id: web
+        profile: PixelBlock.mailProfile()
         anchors.fill: parent
         // Arm the tracking-pixel blocker on the default profile before this
         // view loads anything. main.cpp leaves it unarmed so the Inbox does not
@@ -273,29 +279,32 @@ Item {
         onNavigationRequested: function (req) {
             var u = req.url.toString()
             if (u.indexOf("file:") === 0) {
-                // A file dropped onto the editor: Chromium wants to open it.
-                // Keep the editor put and pass the path up to be attached.
-                root.fileDropped(u)
                 req.reject()
+                // Only treat OS drag-and-drop (not clicking a pasted link) as an
+                // attachment drop so pasted file: links cannot stage local files.
+                if (req.navigationType !== WebEngineNavigationRequest.LinkClickedNavigation)
+                    root.fileDropped(u)
                 return
             }
             if (u.indexOf("mailbox-ai:") === 0) {
-                // The toolbar's AI button (calloutBootJS). Same trick as the
-                // dropped file above: reject the navigation, raise a signal.
-                root.aiDraft()
                 req.reject()
+                if (req.isMainFrame && root._editorToken.length > 0 && u === "mailbox-ai:" + root._editorToken)
+                    root.aiDraft()
                 return
             }
             if (u.indexOf("mailbox-send:") === 0) {
-                // Ctrl+Enter inside the page (calloutBootJS keydown listener).
-                root.sendRequested()
                 req.reject()
+                if (req.isMainFrame && root._editorToken.length > 0 && u === "mailbox-send:" + root._editorToken)
+                    root.sendRequested()
                 return
             }
             if (req.navigationType === WebEngineNavigationRequest.LinkClickedNavigation) {
-                Qt.openUrlExternally(req.url)
+                win.openExternalUrl(req.url)
                 req.reject()
+                return
             }
+            if (u !== "about:blank")
+                req.reject()
         }
         onLoadingChanged: function (req) {
             if (req.status === WebEngineView.LoadSucceededStatus) {

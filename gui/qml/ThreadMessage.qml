@@ -206,7 +206,7 @@ Item {
         if (!root.msg.id || root.unsubState === "busy") return
         root.unsubState = "busy"
         win.unsubscribeId(root.msg.id, function (ok, kind, url) {
-            if (ok && kind === "link" && url) Qt.openUrlExternally(url)
+            if (ok && kind === "link" && url) win.openExternalUrl(url)
             root.unsubState = ok ? "done" : ""
         })
     }
@@ -294,10 +294,10 @@ Item {
         // cid-patching are unaffected. Nothing here reaches other mail (this is
         // a whole WebEngineView per Message, not a same-origin frame like the
         // Feed's cards), but a script could still phone home on its own.
-        var nonce = Qt.md5(String(Math.random()) + root.msg.id + Date.now())
+        var nonce = Mailbox.randomHex(16)
         var head =
           "<!DOCTYPE html><html><head><meta charset='utf-8'>" +
-          "<meta http-equiv='Content-Security-Policy' content=\"script-src 'nonce-" + nonce + "' 'strict-dynamic'\">" +
+          "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'nonce-" + nonce + "' 'strict-dynamic'; style-src 'unsafe-inline' https: http:; img-src data: https: http:; font-src data: https: http:; media-src data: https: http:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; worker-src 'none'\">" +
           "<meta name='viewport' content='width=device-width, initial-scale=1'>" +
           "<meta name='color-scheme' content='" + (dark ? "dark" : "light") + "'>" +
           "<style>" + css + "</style></head>"
@@ -944,6 +944,7 @@ Item {
                     active: root.htmlMode && !root.reviving
                     onLoaded: root.renderHtml()
                     sourceComponent: WebEngineView {
+                        profile: PixelBlock.mailProfile()
                         backgroundColor: root.applyDark ? Theme.background : "#ffffff"
                         // Arm the tracking-pixel blocker before this mail's HTML
                         // fetches anything remote, main.cpp leaves it unarmed
@@ -955,12 +956,16 @@ Item {
                         // sheet resizes to real content without a guessed delay.
                         onContentsSizeChanged: if (root.htmlMode) root.measureHtml()
                         onNavigationRequested: function (req) {
+                            var u = "" + req.url
                             if (req.navigationType === WebEngineNavigationRequest.LinkClickedNavigation) {
-                                Qt.openUrlExternally(req.url)
+                                win.openExternalUrl(req.url)
                                 req.reject()
+                                return
                             }
+                            if (u !== "about:blank" && u.indexOf("data:") !== 0)
+                                req.reject()
                         }
-                        onNewWindowRequested: function (req) { Qt.openUrlExternally(req.requestedUrl) }
+                        onNewWindowRequested: function (req) { win.openExternalUrl(req.requestedUrl) }
                         onJavaScriptConsoleMessage: function (lvl, msg) {
                             if (msg.indexOf("__mbzoom ") === 0) root.zoomInline(msg.slice(9))
                         }
@@ -1046,7 +1051,7 @@ Item {
                 selectedTextColor: Theme.textPrimary
                 palette.link: Theme.accent
                 Behavior on color { ColorAnimation { duration: Theme.anim } }
-                onLinkActivated: function (link) { Qt.openUrlExternally(link) }
+                onLinkActivated: function (link) { win.openExternalUrl(link) }
             }
 
             Rectangle {

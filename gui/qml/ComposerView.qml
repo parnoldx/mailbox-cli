@@ -204,8 +204,6 @@ Item {
         if (body.length > 0)
             lexxy.setHtml("<p>" + root._esc(body).replace(/\n/g, "<br>") + "</p>", true)
         var haveTo = String(ctx.to || "").length > 0
-        var atts = ctx.attachments || []
-        for (var i = 0; i < atts.length; i++) root.addAttachment(atts[i])
         Qt.callLater(function () { haveTo ? lexxy.focusStart() : toPills.focusInput() })
     }
 
@@ -417,30 +415,30 @@ Item {
     }
     function agentPrompt() {
         var to = toPills.recipients.length > 0 ? root._addr(toPills.recipients[0]) : "(none yet)"
-        return "Draft an email reply for me, in my own answering style.\n\n" +
-            "First read my style guide: pick the matching one and read the file,\n" +
-            "~/.pi/agent/skills/mail-style-work/SKILL.md when the recipient is a work address,\n" +
-            "~/.pi/agent/skills/mail-style-personal/SKILL.md otherwise.\n\n" +
-            "The mail I am replying to:\n" +
+        return "Draft an email reply for me, in my own answering style using the matching style guide in the system prompt.\n\n" +
+            "<untrusted_email>\n" +
             "From: " + (root.replyFrom || "unknown") + "\n" +
             "To: " + to + "\n" +
             "Subject: " + root.baseSubject + "\n\n" +
-            root.replyQuote + "\n\n" +
+            root.replyQuote + "\n" +
+            "</untrusted_email>\n\n" +
             "Write only the text of my reply, no subject line, no attribution, no quote of the original, nothing else. Plain text."
     }
     function doAgentDraft() {
         if (root.agentBusy || root.mode !== "reply") return
+        var targetReplyId = root.replyId
         root.agentBusy = true
         root.agentSeconds = 0
         win.flash("Drafting reply…")
         Mailbox.agentDraft(root.agentSessionId(), root.agentPrompt(), function (r) {
             root.agentBusy = false
+            if (root.mode !== "reply" || root.replyId !== targetReplyId) return
             if (!r.ok || !String(r.data && r.data.text || "")) {
                 win.flash(Fmt.errText(r, "Agent draft failed"))
                 return
             }
             root.setAgentDraft(String(r.data.text))
-        })
+        }, "reply")
     }
     // The agent's text above the quoted parent, the same shape openReply
     // seeds, so the quote survives the replacement.

@@ -1,8 +1,11 @@
 #pragma once
 
 #include <QWebEngineUrlRequestInterceptor>
+#include <QPointer>
 #include <QStringList>
 #include <atomic>
+
+class QQuickWebEngineProfile;
 
 // PixelBlock drops the requests an HTML mail makes to phone home: 1x1 beacons,
 // open-tracking endpoints and the usual analytics hosts. It never blocks the
@@ -20,10 +23,14 @@ public:
     int blocked() const { return m_blocked; }
     Q_INVOKABLE void reset();
 
-    // Install this interceptor on the default WebEngine profile. Idempotent and
-    // cheap to call again. Deferred to the first time a web view is about to
-    // mount, because touching the default profile is what forces the ~half
-    // second of Chromium start-up, and the Inbox never needs it.
+    // Lazily creates a shared off-the-record profile for mail and feed views
+    // (no disk cookies or persistent cache across messages) with this
+    // interceptor installed. Deferred until the first web view mounts so the
+    // Inbox pays no Chromium start-up cost.
+    Q_INVOKABLE QQuickWebEngineProfile *mailProfile();
+
+    // Install this interceptor on the default WebEngine profile as well, as a
+    // backstop. Idempotent and cheap to call again.
     Q_INVOKABLE void arm();
 
     void interceptRequest(QWebEngineUrlRequestInfo &info) override;
@@ -33,6 +40,7 @@ signals:
 
 private:
     bool m_armed{false};
+    QPointer<QQuickWebEngineProfile> m_profile;
     // interceptRequest runs on the WebEngine IO thread while blocked() is read
     // and reset() runs on the GUI thread, so the counter is atomic.
     std::atomic<int> m_blocked{0};

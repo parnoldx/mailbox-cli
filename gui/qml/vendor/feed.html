@@ -158,8 +158,14 @@
   var LAST_MARK = "";
   var DR = "";              // Dark Reader source, handed in by QML
   var THEME = { dark: true };
+  var TOKEN = "";           // Per-load auth token for feed: bridge, kept private
+
+  function fire(action) {
+    if (TOKEN) location.href = "feed:" + TOKEN + "/" + action;
+  }
 
   // ---------- inbound from QML ----------
+  window.__setToken = function (t) { TOKEN = String(t || ""); };
   window.__setDrLib = function (src) { DR = src || ""; };
 
   window.__setTheme = function (t) {
@@ -210,7 +216,7 @@
 
   window.__openFullHi = function () {
     if (HI >= 0 && HI < DATA.rows.length)
-      location.href = "feed:openfull/" + encodeURIComponent(DATA.rows[HI].id);
+      fire("openfull/" + encodeURIComponent(DATA.rows[HI].id));
   };
 
   window.__trashHi = function () {
@@ -222,7 +228,7 @@
     var target = (hiCard && hiCard.classList.contains("open")) ? hiCard
                : (open.length === 1 ? open[0] : hiCard);
     if (target)
-      location.href = "feed:trash/" + encodeURIComponent(target.dataset.id);
+      fire("trash/" + encodeURIComponent(target.dataset.id));
   };
 
   window.__state = function () {
@@ -278,7 +284,7 @@
               '<div class="htext"><div class="htitle">' + esc(h.title || "The Feed") + '</div>' +
               '<div class="hstatus">' + esc(h.status || "") + '</div></div>';
     if (DATA.newCount > 0)
-      out += '<button class="markall" onclick="location.href=\'feed:markall\'">Mark all read</button>';
+      out += '<button class="markall" type="button">Mark all read</button>';
     out += '</div><div class="hgap"></div>';
 
     if (!rows.length) {
@@ -297,6 +303,8 @@
     }
     WRAP.innerHTML = out;
 
+    var markAllBtn = WRAP.querySelector(".markall");
+    if (markAllBtn) markAllBtn.addEventListener("click", function () { fire("markall"); });
     var cards = WRAP.querySelectorAll(".card");
     for (var j = 0; j < cards.length; j++) wireCard(cards[j]);
     applyHi();
@@ -336,11 +344,11 @@
     });
     card.querySelector(".chip-open").addEventListener("click", function (e) {
       e.stopPropagation();
-      location.href = "feed:openfull/" + encodeURIComponent(card.dataset.id);
+      fire("openfull/" + encodeURIComponent(card.dataset.id));
     });
     card.querySelector(".chip-trash").addEventListener("click", function (e) {
       e.stopPropagation();
-      location.href = "feed:trash/" + encodeURIComponent(card.dataset.id);
+      fire("trash/" + encodeURIComponent(card.dataset.id));
     });
     fillSnippet(card);
     updateUnsub(card);
@@ -367,7 +375,7 @@
       pill.className = "chip chip-unsub";
       pill.addEventListener("click", function (e) {
         e.stopPropagation();
-        location.href = "feed:unsub/" + encodeURIComponent(card.dataset.id);
+        fire("unsub/" + encodeURIComponent(card.dataset.id));
       });
       card.querySelector(".foot").appendChild(pill);
     }
@@ -438,7 +446,7 @@
     // only the two scripts we inject ourselves carry the nonce. Mail CSS and
     // images are deliberately left alone.
     var csp = '<meta http-equiv="Content-Security-Policy" ' +
-              "content=\"script-src 'nonce-" + nonce + "' 'strict-dynamic'\">";
+              "content=\"default-src 'none'; script-src 'nonce-" + nonce + "' 'strict-dynamic'; style-src 'unsafe-inline' https: http:; img-src data: https: http:; font-src data: https: http:; media-src data: https: http:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; worker-src 'none'\">";
     return '<!DOCTYPE html><html><head><meta charset="utf-8">' + csp +
            '<meta name="viewport" content="width=device-width,initial-scale=1">' +
            '<meta name="color-scheme" content="' + (dark ? "dark" : "light") + '">' +
@@ -466,6 +474,7 @@
     var row = DATA.rows[+card.dataset.idx] || {};
     var f = document.createElement("iframe");
     f.setAttribute("scrolling", "no");
+    f.setAttribute("sandbox", "allow-same-origin allow-scripts allow-popups");
     // The ping in bodyDoc() normally gets here first; `load` stays as the
     // backstop for a document that somehow never ran it.
     f.addEventListener("load", function () { armIframe(card, f); });
@@ -573,7 +582,7 @@
       ensureIframe(card);
       var dr = card.dataset.date || "";
       if (dr && dr > LAST_MARK) LAST_MARK = dr;
-      if (dr) location.href = "feed:mark/" + encodeURIComponent(dr);
+      if (dr) fire("mark/" + encodeURIComponent(dr));
     }
   }
   function toggleCard(card) { setOpen(card, !card.classList.contains("open")); }

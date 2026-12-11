@@ -205,7 +205,7 @@ Item {
     // (The pill only exists once the body has loaded, so rec is always here.)
     function unsubId(id) {
         win.unsubscribeId(id, function (ok, kind, url) {
-            if (ok && kind === "link" && url) Qt.openUrlExternally(url)
+            if (ok && kind === "link" && url) win.openExternalUrl(url)
             if (!ok) return
             var rec = root.bodies[id]
             if (!rec) return
@@ -229,6 +229,8 @@ Item {
         Behavior on color { ColorAnimation { duration: Theme.anim } }
     }
 
+    property string _feedToken: ""
+
     // The feed page. Wrapped in a Loader so a Wayland remap (a workspace switch
     // away and back) that leaves QtWebEngine painting a black surface can be
     // shaken off by tearing the whole view down and rebuilding it, the only
@@ -239,6 +241,7 @@ Item {
         height: parent.height
         active: !root._reviving
         sourceComponent: WebEngineView {
+            profile: PixelBlock.mailProfile()
             backgroundColor: Theme.windowBg
             url: "qrc:/qml/vendor/feed.html"
             // A click must not leave keyboard focus inside the page: a focused
@@ -257,6 +260,8 @@ Item {
             onLoadingChanged: function (req) {
                 if (req.status !== WebEngineView.LoadSucceededStatus) return
                 root._ready = true
+                root._feedToken = Mailbox.randomHex(16)
+                root._js("__setToken(" + JSON.stringify(root._feedToken) + ")")
                 root._js("__setDrLib(" + JSON.stringify(
                     (typeof DarkReaderJs === "string") ? DarkReaderJs : "") + ")")
                 root._js("__setTheme(" + JSON.stringify(root._themeObj()) + ")")
@@ -275,24 +280,31 @@ Item {
                 var u = "" + req.url
                 if (u.indexOf("feed:") === 0) {
                     req.reject()
-                    if (u.indexOf("feed:openfull/") === 0)
-                        win.openMessage(decodeURIComponent(u.substring(14)))
-                    else if (u.indexOf("feed:unsub/") === 0)
-                        root.unsubId(decodeURIComponent(u.substring(11)))
-                    else if (u.indexOf("feed:trash/") === 0)
-                        win.trashId(decodeURIComponent(u.substring(11)))
-                    else if (u === "feed:markall")
+                    var prefix = "feed:" + root._feedToken + "/"
+                    if (!req.isMainFrame || root._feedToken.length === 0 || u.indexOf(prefix) !== 0)
+                        return
+                    var rest = u.substring(prefix.length)
+                    if (rest.indexOf("openfull/") === 0)
+                        win.openMessage(decodeURIComponent(rest.substring(9)))
+                    else if (rest.indexOf("unsub/") === 0)
+                        root.unsubId(decodeURIComponent(rest.substring(6)))
+                    else if (rest.indexOf("trash/") === 0)
+                        win.trashId(decodeURIComponent(rest.substring(6)))
+                    else if (rest === "markall")
                         root.markAllRead()
-                    else if (u.indexOf("feed:mark/") === 0)
-                        root.markUpTo(decodeURIComponent(u.substring(10)))
+                    else if (rest.indexOf("mark/") === 0)
+                        root.markUpTo(decodeURIComponent(rest.substring(5)))
                     return
                 }
                 if (req.navigationType === WebEngineNavigationRequest.LinkClickedNavigation) {
-                    Qt.openUrlExternally(req.url)
+                    win.openExternalUrl(req.url)
                     req.reject()
+                    return
                 }
+                if (u !== "qrc:/qml/vendor/feed.html" && u.indexOf("about:srcdoc") !== 0 && u !== "about:blank")
+                    req.reject()
             }
-            onNewWindowRequested: function (req) { Qt.openUrlExternally(req.requestedUrl) }
+            onNewWindowRequested: function (req) { win.openExternalUrl(req.requestedUrl) }
         }
     }
 

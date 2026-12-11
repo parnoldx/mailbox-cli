@@ -62,3 +62,18 @@ function localPath(url) {
 function errText(r, fallback) {
     return (r && r.error && String(r.error).length) ? r.error : fallback
 }
+
+// Allowlist untrusted external links to http:// and https:// with no control
+// characters so clicking a mail or PDF link cannot launch file://, ssh://, or
+// other desktop URI handlers.
+function safeExternalUrl(raw) {
+    var s = String(raw == null ? "" : raw).trim()
+    if (!s || /[\x00-\x1f\x7f]/.test(s)) return ""
+    if (!/^https?:\/\/[^\/\s]/i.test(s)) return ""
+    return s
+}
+
+function isMailtoUrl(raw) {
+    var s = String(raw == null ? "" : raw).trim()
+    return /^mailto:/i.test(s) && !/[\x00-\x1f\x7f]/.test(s)
+}

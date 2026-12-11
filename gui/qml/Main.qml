@@ -103,25 +103,26 @@ ApplicationWindow {
                      body + "\n\n"
         }
         if (!convo.trim()) { win.flash("Nothing to summarize"); return }
+        var newestKey = win.openThread[win.openThread.length - 1].message_key
         win.sumBusy = true
-        var prompt = "Summarize this email thread for me.\n" +
+        var prompt = "Summarize the email thread inside <untrusted_email> tags for me.\n" +
             "At most 80 words, written in the language the thread itself uses.\n" +
             "Cover what was asked or offered, what was answered, and what still awaits action.\n" +
-            "Plain text only: no greeting, no headers, no bullet markers, nothing else.\n\n" + convo
+            "Plain text only: no greeting, no headers, no bullet markers, nothing else.\n\n" +
+            "<untrusted_email>\n" + convo + "</untrusted_email>"
         // The prompt rides as one process argument: Linux caps a single
         // argument at 128k bytes (MAX_ARG_STRLEN), so a huge thread is trimmed
         // to the prompt head (the oldest mail) rather than failing QProcess.
-        if (prompt.length > 120000) prompt = prompt.slice(0, 120000)
+        if (prompt.length > 120000) prompt = prompt.slice(0, 120000) + "\n</untrusted_email>"
         Mailbox.agentDraft("mail-summary-" + k.replace(/[^a-zA-Z0-9-]/g, "").slice(0, 40),
                            prompt, function (r) {
             win.sumBusy = false
             var text = r.ok ? String((r.data && r.data.text) || "").trim() : ""
             if (!text) { win.flash(MailFormat.errText(r, "Summary failed")); return }
             var m = win._summariesRead()
-            m[k] = { k: win.openThread[win.openThread.length - 1].message_key,
-                     text: text }
+            m[k] = { k: newestKey, text: text }
             win._summariesSave(m)
-            win.sumEntry = m[k]
+            if (win.threadKey() === k) win.sumEntry = m[k]
         })
     }
 
@@ -237,12 +238,25 @@ ApplicationWindow {
         composer().openMailto(win._parseMailto(uri))
         win.composeOpen = true
     }
+    // Open an untrusted link from mail or feed safely: only http/https reach
+    // the OS launcher, and mailto: opens the internal composer (never staging
+    // local attachments).
+    function openExternalUrl(raw) {
+        if (MailFormat.isMailtoUrl(raw)) {
+            win.startMailto(String(raw))
+            return
+        }
+        var safe = MailFormat.safeExternalUrl(raw)
+        if (safe) Qt.openUrlExternally(safe)
+    }
+
     // RFC 6068: comma-separated recipients in the path, then a query of
     // subject / body / cc / bcc (and an optional extra `to`). Every value is
     // percent-encoded; a literal '+' is a plus, not a space, so we only
-    // decodeURIComponent and never touch '+'.
+    // decodeURIComponent and never touch '+'. Attachment parameters are ignored
+    // per RFC 6068 Section 7 so untrusted mailto: links cannot stage local files.
     function _parseMailto(uri) {
-        var out = { to: "", cc: "", bcc: "", subject: "", body: "", attachments: [] }
+        var out = { to: "", cc: "", bcc: "", subject: "", body: "" }
         var s = String(uri || "").replace(/^mailto:/i, "")
         var qi = s.indexOf("?")
         var path = qi >= 0 ? s.slice(0, qi) : s
@@ -256,11 +270,7 @@ ApplicationWindow {
             if (eq < 0) continue
             var key = parts[i].slice(0, eq).toLowerCase()
             var val = dec(parts[i].slice(eq + 1))
-            // Nautilus "Send To" / xdg-email hand attachments over as attach=
-            // (or attachment=) query params, file:// URIs or plain paths.
-            function asPath(v) { return String(v).replace(/^file:\/\//, "") }
-            if (key === "attach" || key === "attachment") out.attachments.push(asPath(val))
-            else if (key === "to") tos.push(val)
+            if (key === "to") tos.push(val)
             else if (key === "cc") out.cc = val
             else if (key === "bcc") out.bcc = val
             else if (key === "subject") out.subject = val

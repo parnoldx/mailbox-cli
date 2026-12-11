@@ -7,6 +7,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Pdf
 import QtQuick.Shapes
+import "MailFormat.js" as MailFormat
 
 /*!
     \qmltype PdfMultiPageView
@@ -507,8 +508,10 @@ Item {
                             (link) => {
                                 if (link.page >= 0)
                                     root.goToLocation(link.page, link.location, link.zoom)
-                                else
-                                    Qt.openUrlExternally(url)
+                                else {
+                                    var safe = MailFormat.safeExternalUrl(url)
+                                    if (safe) Qt.openUrlExternally(safe)
+                                }
                             }
                     }
                 }
