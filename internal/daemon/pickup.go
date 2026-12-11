@@ -149,7 +149,7 @@ func (d *Daemon) handOver(from, code, link string) bool {
 	} else if link != "" {
 		body += " · login link in the mail"
 	}
-	if err := run("wl-copy", copied); err != nil {
+	if err := copyClipboard(copied); err != nil {
 		d.logf("pickup: no clipboard: %v", err)
 		return false
 	}
@@ -167,10 +167,10 @@ func (d *Daemon) handOver(from, code, link string) bool {
 	// critical urgency, the rule exists to keep branded chat apps quiet).
 	// A Pickup is the one alert worth breaking DND for, since a login form is
 	// waiting, and naming the app here is what put it in the silenced class.
-	if err := run("notify-send", "-u", "critical", title, body); err != nil {
+	if err := run("notify-send", "-u", "critical", "--", title, body); err != nil {
 		d.logf("pickup: no notification: %v", err)
 	}
-	d.logf("pickup from %s: code %q link %q", who, code, link)
+	d.logf("pickup from %s: code=%t host=%q", who, code != "", hostOf(link))
 	return true
 }
 
@@ -178,11 +178,29 @@ func (d *Daemon) handOver(from, code, link string) bool {
 // the token behind it. A URL that will not parse is shown as it is rather than
 // swallowed: something is better than an empty notification.
 func hostOf(link string) string {
+	if link == "" {
+		return ""
+	}
 	u, err := url.Parse(link)
 	if err != nil || u.Host == "" {
 		return link
 	}
 	return u.Host
+}
+
+const desktopCmdTimeout = 5 * time.Second
+
+// copyClipboard puts text on the Wayland clipboard via wl-copy's stdin so
+// secrets (OTP codes, magic links) never appear in /proc/<pid>/cmdline.
+var copyClipboard = func(text string) error {
+	if _, err := exec.LookPath("wl-copy"); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), desktopCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "wl-copy")
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run()
 }
 
 // run is a desktop side effect that is allowed to be unavailable. A var so a
@@ -192,7 +210,9 @@ var run = func(name string, args ...string) error {
 	if _, err := exec.LookPath(name); err != nil {
 		return err
 	}
-	return exec.Command(name, args...).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), desktopCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Run()
 }
 
 // pickupLoop bins Pickups whose window has passed. Like bubbleLoop it scans by

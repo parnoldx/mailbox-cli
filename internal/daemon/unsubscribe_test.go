@@ -173,3 +173,22 @@ func TestUnsubscribeWithoutAnOfferSaysSo(t *testing.T) {
 		t.Fatalf("resp = %+v, want a usage error", resp)
 	}
 }
+
+func TestUnsubscribeRefusesNonPublicIPs(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1:443",
+		"[::1]:443",
+		"10.0.0.1:443",
+		"192.168.1.1:443",
+		"169.254.169.254:443",
+		"100.64.0.1:443",
+		"[fd00::1]:443",
+	}
+	for _, addr := range blocked {
+		conn, err := safePublicDialContext(context.Background(), "tcp", addr)
+		if err == nil {
+			conn.Close()
+			t.Errorf("safePublicDialContext(%q) succeeded, want error", addr)
+		}
+	}
+}

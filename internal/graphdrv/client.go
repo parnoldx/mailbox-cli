@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +41,48 @@ type Client struct {
 
 // NewClient talks to the real Graph as whoever auth signed in.
 func NewClient(auth *Auth) *Client {
-	return &Client{Base: Base, HTTP: &http.Client{Timeout: 60 * time.Second}, Token: auth.Token, ForceRefresh: auth.Expire}
+	return &Client{
+		Base: Base,
+		HTTP: &http.Client{
+			Timeout: 60 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if !sameGraphOrigin(via[0].URL.String(), req.URL.String()) {
+					return fmt.Errorf("refusing cross-origin redirect to %s", req.URL.Host)
+				}
+				return nil
+			},
+		},
+		Token:        auth.Token,
+		ForceRefresh: auth.Expire,
+	}
+}
+
+func sameGraphOrigin(a, b string) bool {
+	ua, err := url.Parse(a)
+	if err != nil || ua.Scheme == "" || ua.Host == "" {
+		return false
+	}
+	ub, err := url.Parse(b)
+	if err != nil || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	sa, sb := strings.ToLower(ua.Scheme), strings.ToLower(ub.Scheme)
+	if sa != sb {
+		return false
+	}
+	portOf := func(s string, u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if s == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(ua.Hostname(), ub.Hostname()) && portOf(sa, ua) == portOf(sb, ub)
 }
 
 // APIError is Graph refusing a request, with its code, "ErrorItemNotFound",
@@ -103,9 +145,13 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 
 // raw is do without the decoding, for the MIME of a message.
 func (c *Client) raw(ctx context.Context, r request) ([]byte, error) {
-	url := r.path
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-		url = c.Base + r.path
+	target := r.path
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		if !sameGraphOrigin(c.Base, target) {
+			return nil, fmt.Errorf("graph: refusing cross-origin URL %q", target)
+		}
+	} else {
+		target = c.Base + r.path
 	}
 	for attempt := 0; ; attempt++ {
 		token, err := c.Token(ctx)
@@ -116,7 +162,7 @@ func (c *Client) raw(ctx context.Context, r request) ([]byte, error) {
 		if r.body != nil {
 			body = bytes.NewReader(r.body)
 		}
-		req, err := http.NewRequestWithContext(ctx, r.method, url, body)
+		req, err := http.NewRequestWithContext(ctx, r.method, target, body)
 		if err != nil {
 			return nil, err
 		}

@@ -2,6 +2,8 @@ package davsync
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/url"
 	"strings"
 
@@ -92,13 +94,39 @@ func (w *Writer) Delete(ctx context.Context, c mirror.Collection, o mirror.Objec
 // Href names the file a new object goes in, as a path, the shape a server
 // reports its own objects in. The UID names the file, which is what every
 // client does and the only convention under which a second write to the same
-// object lands on the same URL.
+// object lands on the same URL. Untrusted UIDs containing path separators,
+// traversal segments, or URL-special characters are mapped deterministically
+// to a single safe segment so an incoming invite can never write outside the
+// collection.
 func Href(c mirror.Collection, uid string) string {
 	base := strings.TrimSuffix(c.URL, "/")
 	if u, err := url.Parse(base); err == nil && u.Path != "" {
-		base = strings.TrimSuffix(u.Path, "/")
+		base = strings.TrimSuffix(u.EscapedPath(), "/")
 	}
-	return base + "/" + uid + ".ics"
+	return base + "/" + safeUIDSegment(uid) + ".ics"
+}
+
+func safeUIDSegment(uid string) string {
+	if isSafeUIDSegment(uid) {
+		return uid
+	}
+	sum := sha256.Sum256([]byte(uid))
+	return hex.EncodeToString(sum[:16])
+}
+
+func isSafeUIDSegment(uid string) bool {
+	if uid == "" || uid == "." || uid == ".." || strings.Contains(uid, "..") {
+		return false
+	}
+	for i := 0; i < len(uid); i++ {
+		ch := uid[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '@'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // absolute resolves an href the server gave us, usually a path, against the

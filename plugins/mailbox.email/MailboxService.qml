@@ -220,11 +220,13 @@ Item {
       ? newMsgs[0].subject
       : newMsgs.slice(0, 3).map(function(m) { return m.name + ": " + m.subject }).join("\n")
 
+    toastProcess.running = false
     toastProcess.command = [
       "notify-send",
       "-a", "Mailbox",
       "-i", "mail-unread",
       "-h", "string:x-canonical-private-synchronous:mailbox",
+      "--",
       title,
       body
     ]

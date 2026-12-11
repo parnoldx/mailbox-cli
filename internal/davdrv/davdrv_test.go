@@ -224,3 +224,35 @@ func TestAServerErrorIsReportedWithWhatItSaid(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestResolveRefusesCrossOriginDiscoveryAndPreservesEscapedPath(t *testing.T) {
+	c := New(Config{Endpoint: "https://dav.example.com/dav/"})
+	if got := c.resolve("https://evil.example.net/steal"); got != "" {
+		t.Fatalf("resolve cross-origin = %q, want empty", got)
+	}
+	if got := c.resolve("http://dav.example.com/downgrade"); got != "" {
+		t.Fatalf("resolve scheme downgrade = %q, want empty", got)
+	}
+	if got := c.resolve("/dav/cal/"); got != "https://dav.example.com/dav/cal/" {
+		t.Fatalf("resolve relative = %q", got)
+	}
+	if c.Owns("http://dav.example.com/dav/cal/") {
+		t.Fatal("Owns must reject scheme downgrade")
+	}
+	if !c.Owns("HTTPS://DAV.EXAMPLE.COM:443/dav/cal/") {
+		t.Fatal("Owns must accept equivalent canonical origin")
+	}
+	if got := pathOf("https://dav.example.com/dav/cal/a%23b%20c.ics"); got != "/dav/cal/a%23b%20c.ics" {
+		t.Fatalf("pathOf = %q, want escaped path", got)
+	}
+}
+
+func TestCrossOriginRedirectRefused(t *testing.T) {
+	c, base := server(t, func(w http.ResponseWriter, r *http.Request, body string) {
+		http.Redirect(w, r, "https://evil.example.net/capture", http.StatusFound)
+	})
+	_, err := c.Sync(context.Background(), base+"/dav/cal/", "")
+	if err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("err = %v, want cross-origin redirect error", err)
+	}
+}

@@ -11,32 +11,37 @@ const now = Date.parse("2026-08-23T10:00:00+02:00")
 const argv = text => todoAddArgv(text, now, Model)
 
 test("a bare line is still just a title, no due date", () => {
-  assert.deepEqual(argv("call the plumber"), ["todo", "add", "call the plumber"])
+  assert.deepEqual(argv("call the plumber"), ["todo", "add", "--", "call the plumber"])
   assert.equal(argv("   "), null)
+})
+
+test("a title starting with a dash stays positional after --", () => {
+  assert.deepEqual(argv("--priority high call bank"), ["todo", "add", "--", "--priority high call bank"])
+  assert.deepEqual(argv("- call bank"), ["todo", "add", "--", "- call bank"])
 })
 
 test("a trailing ! sets priority but keeps the todo loose", () => {
   assert.deepEqual(argv("call the plumber !"),
-    ["todo", "add", "call the plumber", "--priority", "low"])
+    ["todo", "add", "--priority", "low", "--", "call the plumber"])
   assert.deepEqual(argv("ship the release !!!"),
-    ["todo", "add", "ship the release", "--priority", "high"])
+    ["todo", "add", "--priority", "high", "--", "ship the release"])
 })
 
 test("a named day rides along as a date-only --due", () => {
   assert.deepEqual(argv("buy milk friday !"),
-    ["todo", "add", "buy milk", "--due", "2026-08-28", "--priority", "low"])
+    ["todo", "add", "--due", "2026-08-28", "--priority", "low", "--", "buy milk"])
   assert.deepEqual(argv("Rechnung zahlen morgen"),
-    ["todo", "add", "Rechnung zahlen", "--due", "2026-08-24"])
+    ["todo", "add", "--due", "2026-08-24", "--", "Rechnung zahlen"])
 })
 
 test("a time on the day makes the due a datetime", () => {
   assert.deepEqual(argv("call mom tuesday 18:00"),
-    ["todo", "add", "call mom", "--due", "2026-08-25 18:00"])
+    ["todo", "add", "--due", "2026-08-25 18:00", "--", "call mom"])
 })
 
 test("a /list in the phrase becomes --list", () => {
   assert.deepEqual(argv("einkaufen morgen /Arbeit"),
-    ["todo", "add", "einkaufen", "--due", "2026-08-24", "--list", "Arbeit"])
+    ["todo", "add", "--due", "2026-08-24", "--list", "Arbeit", "--", "einkaufen"])
 })
 
 // Model.js is a slice of the calendar widget's, and every line of it has to stay

@@ -19,11 +19,11 @@ function todoAddArgv(text, nowMs, Model) {
   var today = Model.keyForDate(new Date(now))
 
   var draft = Model.parseEventPhrase(raw, today, now, [])
-  if (!draft) return ["todo", "add", raw]
+  if (!draft) return ["todo", "add", "--", raw]
   draft.kind = "task"
 
   var built = Model.buildQuickAddRequest(draft, now)
-  if (!built || !built.ok) return ["todo", "add", draft.title || raw]
+  if (!built || !built.ok) return ["todo", "add", "--", draft.title || raw]
 
   var req = built.request
   // No date word in the line -> stay a loose todo, the way a bare Super+N
@@ -34,14 +34,14 @@ function todoAddArgv(text, nowMs, Model) {
   }
 
   var mapped = Model.requestToArgs(req)
-  if (!mapped || !mapped.cmd) return ["todo", "add", draft.title || raw]
+  if (!mapped || !mapped.cmd) return ["todo", "add", "--", draft.title || raw]
 
   var argv = mapped.cmd.slice()
   var a = mapped.args || {}
-  if (a.positional) argv.push(String(a.positional))
   if (a.due) argv.push("--due", String(a.due))
   if (a.priority) argv.push("--priority", String(a.priority))
   if (a.list) argv.push("--list", String(a.list))
+  if (a.positional) argv.push("--", String(a.positional))
   return argv
 }
 

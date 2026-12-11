@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -11,15 +13,77 @@ import (
 	"mailbox/internal/unsubscribe"
 )
 
+// isPublicIP rejects loopback, private (RFC 1918 / ULA), link-local,
+// multicast, unspecified, and CGNAT/documentation ranges so RFC 8058 one-click
+// POSTs from untrusted email headers cannot reach localhost or LAN services.
+func isPublicIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if addr.Is4() {
+		// Reject 100.64.0.0/10 (RFC 6598 shared/CGNAT) and 0.0.0.0/8.
+		b := addr.As4()
+		if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) {
+			return false
+		}
+	}
+	return true
+}
+
+func safePublicDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var allowed []net.IP
+	for _, ipa := range ips {
+		if !isPublicIP(ipa.IP) {
+			return nil, fmt.Errorf("refusing non-public address %s for %s", ipa.IP, host)
+		}
+		allowed = append(allowed, ipa.IP)
+	}
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, ip := range allowed {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func newUnsubscribeTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = safePublicDialContext
+	return t
+}
+
 // unsubscribeClient is the one-click POST (RFC 8058): no cookies, no
-// redirects followed blind, and a short timeout so a dead list host does not
-// hang the request. A redirect is answered as the 3xx it is, Go would
-// otherwise turn the POST into a GET, drop the List-Unsubscribe body, and
-// report the landing page's 200 as an unsubscribe that never happened. The
-// caller's fallback (hand the URL to a browser) is the right answer to a
-// redirect anyway.
+// redirects followed blind, no private/loopback targets, and a short timeout
+// so a dead list host does not hang the request. A redirect is answered as the
+// 3xx it is, Go would otherwise turn the POST into a GET, drop the
+// List-Unsubscribe body, and report the landing page's 200 as an unsubscribe
+// that never happened. The caller's fallback (hand the URL to a browser) is
+// the right answer to a redirect anyway.
 var unsubscribeClient = &http.Client{
 	Timeout:       15 * time.Second,
+	Transport:     newUnsubscribeTransport(),
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 

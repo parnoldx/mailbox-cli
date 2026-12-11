@@ -89,9 +89,9 @@ func (d *Daemon) meetOn(ctx context.Context, acct *Account, title string, start,
 		// the meeting exists now, and the url in the reply is the only record
 		// of it. So a failed copy is logged, not failed, the reply still
 		// carries the link.
-		if err := run("wl-copy", url); err != nil {
+		if err := copyClipboard(url); err != nil {
 			d.logf("meet: no clipboard: %v", err)
-		} else if err := run("notify-send", "Meet link copied", title); err != nil {
+		} else if err := run("notify-send", "--", "Meet link copied", title); err != nil {
 			d.logf("meet: no notification: %v", err)
 		}
 	}

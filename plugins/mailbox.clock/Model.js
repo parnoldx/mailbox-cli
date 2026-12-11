@@ -706,16 +706,35 @@ function safeLinkUrl(url) {
   return safeUrl(url)
 }
 
+function urlHost(url) {
+  var text = String(url || "").trim()
+  var idx = text.indexOf("://")
+  if (idx < 0) return ""
+  var rest = text.substring(idx + 3)
+  var slash = rest.search(/[/?#]/)
+  var authority = slash >= 0 ? rest.substring(0, slash) : rest
+  // Strip any userinfo@ before host and any :port suffix.
+  var at = authority.lastIndexOf("@")
+  if (at >= 0) authority = authority.substring(at + 1)
+  if (authority.charAt(0) === "[") {
+    var end = authority.indexOf("]")
+    return end >= 0 ? authority.substring(0, end + 1).toLowerCase() : ""
+  }
+  var colon = authority.indexOf(":")
+  if (colon >= 0) authority = authority.substring(0, colon)
+  return authority.toLowerCase()
+}
+
 // What to call a meeting link in one word, for the pill that holds it.
 function linkProviderLabel(url) {
-  var text = String(url || "").toLowerCase()
-  if (!text) return "Link"
-  if (text.indexOf("zoom.") !== -1) return "Zoom"
-  if (text.indexOf("meet.google.") !== -1) return "Meet"
-  if (text.indexOf("teams.") !== -1) return "Teams"
-  if (text.indexOf("jitsi") !== -1 || text.indexOf("jit.si") !== -1) return "Jitsi"
-  if (text.indexOf("whereby.") !== -1) return "Whereby"
-  if (text.indexOf("webex.") !== -1) return "Webex"
+  var host = urlHost(url)
+  if (!host) return "Link"
+  if (/(^|\.)zoom\.(us|com|gov)$/i.test(host)) return "Zoom"
+  if (host === "meet.google.com") return "Meet"
+  if (/(^|\.)teams\.(microsoft\.com|cloud\.microsoft|live\.com)$/i.test(host)) return "Teams"
+  if (host === "meet.jit.si" || /(^|\.)jitsi\./i.test(host)) return "Jitsi"
+  if (/(^|\.)whereby\.com$/i.test(host)) return "Whereby"
+  if (/(^|\.)webex\.com$/i.test(host)) return "Webex"
   return "Link"
 }
 
@@ -752,8 +771,8 @@ function meetingUrlFor(event) {
 function isMeetingUrl(url) {
   var text = safeUrl(url)
   if (!text || isCalendarFileUrl(text)) return false
-  var host = text.split("//").pop().split("/")[0]
-  return MAILBOX_MEETING_HOST.test(host)
+  var host = urlHost(text)
+  return !!host && MAILBOX_MEETING_HOST.test(host)
 }
 
 // Teams invite links name the legacy host, and a browser that opens one lands
@@ -766,7 +785,7 @@ var TEAMS_APP_PREFIX = "https://teams.cloud.microsoft/"
 
 function appJoinUrl(url) {
   var text = safeUrl(url)
-  if (!text || text.indexOf(TEAMS_LEGACY_PREFIX) !== 0) return text
+  if (!text || text.toLowerCase().indexOf(TEAMS_LEGACY_PREFIX) !== 0) return text
   return TEAMS_APP_PREFIX + text.substring(TEAMS_LEGACY_PREFIX.length)
 }
 
@@ -2267,7 +2286,7 @@ function normalizeColor(color) {
 
 // The best join link in free text, meeting hosts first. A link on an unknown
 // host is a document, not a room to join, so it never wins.
-var MAILBOX_MEETING_HOST = /meet\.|zoom\.|teams\.|jitsi|whereby|webex|gotomeeting|skype\.|discord\.gg/i
+var MAILBOX_MEETING_HOST = /(^|\.)(meet\.google\.com|meet\.jit\.si|zoom\.(us|com|gov)|teams\.(microsoft\.com|cloud\.microsoft|live\.com)|jitsi\.[a-z0-9.-]+|whereby\.com|webex\.com|gotomeeting\.com|skype\.com|discord\.gg)$|^meet\./i
 
 function meetingUrlIn() {
   for (var i = 0; i < arguments.length; i++) {
@@ -2277,8 +2296,8 @@ function meetingUrlIn() {
     for (var j = 0; j < matches.length; j++) {
       var url = matches[j].replace(/[).,;]+$/, "")
       if (!isCalendarFileUrl(url)) {
-        var host = url.split("//").pop().split("/")[0]
-        if (MAILBOX_MEETING_HOST.test(host)) return url
+        var host = urlHost(url)
+        if (host && MAILBOX_MEETING_HOST.test(host)) return url
       }
     }
   }

@@ -187,3 +187,17 @@ func TestDeleteTakesItOffTheServerAndOutOfTheMirror(t *testing.T) {
 		}
 	}
 }
+
+func TestHrefPreventsTraversalAndSpecialChars(t *testing.T) {
+	col := mirror.Collection{URL: "https://dav.example.org/caldav/aufgaben/"}
+	if got := Href(col, "ok-123@example.org"); got != "/caldav/aufgaben/ok-123@example.org.ics" {
+		t.Fatalf("safe uid href = %q", got)
+	}
+	bad := Href(col, "../../../other/target")
+	if !strings.HasPrefix(bad, "/caldav/aufgaben/") || strings.Contains(bad, "..") || strings.Count(bad[len("/caldav/aufgaben/"):], "/") != 0 {
+		t.Fatalf("traversal uid escaped collection: %q", bad)
+	}
+	if bad2 := Href(col, "../../../other/target"); bad != bad2 {
+		t.Fatalf("sanitized href not deterministic: %q vs %q", bad, bad2)
+	}
+}

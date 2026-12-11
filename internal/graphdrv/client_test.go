@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -74,5 +75,29 @@ func TestClientRefreshesAfterARefusedToken(t *testing.T) {
 	}
 	if len(login.grants) != 1 || login.grants[0] != "rt-1" {
 		t.Fatalf("refresh grants: %v, want one with the refresh token from disk", login.grants)
+	}
+}
+
+func TestClientRefusesCrossOriginNextLink(t *testing.T) {
+	calledEvil := false
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calledEvil = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	c := &Client{
+		Base: "https://graph.microsoft.com/v1.0",
+		HTTP: evil.Client(),
+		Token: func(context.Context) (string, error) {
+			return "secret-bearer-token", nil
+		},
+	}
+	_, err := c.raw(context.Background(), request{method: http.MethodGet, path: evil.URL + "/steal"})
+	if err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("err = %v, want cross-origin refusal", err)
+	}
+	if calledEvil {
+		t.Fatal("cross-origin server was contacted with Bearer token")
 	}
 }

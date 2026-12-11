@@ -41,6 +41,22 @@ func TestOf(t *testing.T) {
 			html: `<a href="https://x.example/other">Read more</a>`,
 			want: None,
 		},
+		{
+			name: "body link rejects non-http schemes",
+			html: `<a href="file:///etc/passwd">Unsubscribe</a><a href="ssh://evil.example">Unsubscribe</a><a href="javascript:alert(1)">Unsubscribe</a>`,
+			want: None,
+		},
+		{
+			name: "body link unescapes html entities",
+			html: `<a href="https://x.example/opt-out?a=1&amp;b=2">Unsubscribe</a>`,
+			want: Link, wantURL: "https://x.example/opt-out?a=1&b=2",
+		},
+		{
+			name:            "header rejects empty host or userinfo",
+			listUnsubscribe: "<https://user:pass@list.example/u/1>, <https:///nohost>",
+			listUnsubPost:   "List-Unsubscribe=One-Click",
+			want:            None,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

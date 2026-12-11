@@ -40,7 +40,22 @@ type Client struct {
 
 // New returns a Client. Nothing is requested until it is asked for.
 func New(cfg Config) *Client {
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 60 * time.Second}}
+	c := &Client{cfg: cfg}
+	c.http = &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			// Never forward Basic Auth credentials across origins or downgrade
+			// https to http on redirect.
+			if !sameOrigin(via[0].URL.String(), req.URL.String()) {
+				return fmt.Errorf("refusing cross-origin redirect to %s", req.URL.Host)
+			}
+			return nil
+		},
+	}
+	return c
 }
 
 // Collections implements davsync.Driver: current-user-principal, then the
@@ -528,32 +543,38 @@ func (c *Client) do(ctx context.Context, method, url, depth, body string) (*mult
 
 // resolve turns an href from a response into an absolute URL. Servers answer
 // with paths, and a path stored as a collection URL would not survive being
-// used as one.
+// used as one. Cross-origin URLs returned in XML discovery are refused so
+// Basic Auth credentials are never sent to a third-party host.
 func (c *Client) resolve(href string) string {
 	if href == "" {
 		return ""
 	}
 	base, err := url.Parse(c.cfg.Endpoint)
 	if err != nil {
-		return href
+		return ""
 	}
 	ref, err := url.Parse(href)
 	if err != nil {
-		return href
+		return ""
 	}
-	return base.ResolveReference(ref).String()
+	resolved := base.ResolveReference(ref).String()
+	if !sameOrigin(c.cfg.Endpoint, resolved) {
+		return ""
+	}
+	return resolved
 }
 
-// pathOf reduces an href to the path a server uses to name it. Servers answer
-// with paths and accept them in multiget, and a write has to be able to produce
-// an href in the same shape, otherwise the object we wrote and the same object
-// coming back on the next sync are two rows in the Mirror.
+// pathOf reduces an href to the escaped path a server uses to name it. Servers
+// answer with paths and accept them in multiget, and a write has to be able to
+// produce an href in the same shape, otherwise the object we wrote and the same
+// object coming back on the next sync are two rows in the Mirror.
 func pathOf(href string) string {
-	u, err := url.Parse(strings.TrimSpace(href))
+	trimmed := strings.TrimSpace(href)
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Path == "" {
-		return strings.TrimSpace(href)
+		return trimmed
 	}
-	return u.Path
+	return u.EscapedPath()
 }
 
 func sameURL(a, b string) bool {
@@ -736,27 +757,51 @@ func (s *Set) clientFor(collection string) (Server, error) {
 	return nil, fmt.Errorf("no DAV server is configured for %s", collection)
 }
 
-// Owns implements Server: a URL on this client's host, or on the host of a
-// collection it was configured with.
+// Owns implements Server: a URL on this client's origin (scheme + host + port),
+// or on the origin of a collection it was configured with.
 func (c *Client) Owns(raw string) bool {
-	want := hostOf(raw)
-	if hostOf(c.cfg.Endpoint) == want {
+	if sameOrigin(c.cfg.Endpoint, raw) {
 		return true
 	}
 	for _, col := range c.static {
-		if hostOf(col.URL) == want {
+		if sameOrigin(col.URL, raw) {
 			return true
 		}
 	}
 	return false
 }
 
-func hostOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
+func sameOrigin(a, b string) bool {
+	ua, err := url.Parse(a)
+	if err != nil || ua.Scheme == "" || ua.Host == "" {
+		return false
 	}
-	return u.Host
+	ub, err := url.Parse(b)
+	if err != nil || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	sa, sb := strings.ToLower(ua.Scheme), strings.ToLower(ub.Scheme)
+	if sa != sb {
+		return false
+	}
+	return canonicalHostPort(sa, ua) == canonicalHostPort(sb, ub)
+}
+
+func canonicalHostPort(scheme string, u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
 }
 
 var _ davsync.WriteDriver = (*Set)(nil)

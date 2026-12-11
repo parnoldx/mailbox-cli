@@ -4,6 +4,7 @@
 package unsubscribe
 
 import (
+	"html"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -53,6 +54,26 @@ func Of(listUnsubscribe, listUnsubscribePost, html string) Target {
 // lists them comma-separated, each wrapped in angle brackets).
 var angleURI = regexp.MustCompile(`<([^>]+)>`)
 
+func safeHTTPURL(raw string, httpsOnly bool) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "\r\n\t\x00") {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if httpsOnly {
+		if scheme != "https" || u.User != nil {
+			return ""
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return u.String()
+}
+
 func fromHeader(listUnsubscribe, listUnsubscribePost string) Target {
 	var mailto, https string
 	for _, m := range angleURI.FindAllStringSubmatch(listUnsubscribe, -1) {
@@ -60,8 +81,10 @@ func fromHeader(listUnsubscribe, listUnsubscribePost string) Target {
 		switch {
 		case strings.HasPrefix(strings.ToLower(uri), "mailto:") && mailto == "":
 			mailto = uri
-		case strings.HasPrefix(strings.ToLower(uri), "https://") && https == "":
-			https = uri
+		case https == "":
+			if safe := safeHTTPURL(uri, true); safe != "" {
+				https = safe
+			}
 		}
 	}
 	oneClick := strings.Contains(strings.ToLower(listUnsubscribePost), "list-unsubscribe=one-click")
@@ -113,11 +136,15 @@ func mentionsUnsub(s string) bool {
 // fromBody is a best-effort guess at an unsubscribe link the message offers
 // itself, for the many senders that skip the header. It only ever proposes
 // opening the page, a body link was never declared safe to POST to blind.
-func fromBody(html string) Target {
-	for _, m := range unsubLink.FindAllStringSubmatch(html, -1) {
-		href, text := m[1], tag.ReplaceAllString(m[2], " ")
-		if mentionsUnsub(href) || mentionsUnsub(text) {
-			return Target{Kind: Link, URL: href}
+func fromBody(bodyHTML string) Target {
+	for _, m := range unsubLink.FindAllStringSubmatch(bodyHTML, -1) {
+		href := html.UnescapeString(m[1])
+		text := tag.ReplaceAllString(m[2], " ")
+		if !mentionsUnsub(href) && !mentionsUnsub(text) {
+			continue
+		}
+		if safe := safeHTTPURL(href, false); safe != "" {
+			return Target{Kind: Link, URL: safe}
 		}
 	}
 	return Target{}

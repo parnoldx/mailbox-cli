@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os/exec"
 	"slices"
 	"strings"
@@ -19,12 +21,20 @@ type handedOver struct{ calls [][]string }
 
 func (h *handedOver) install(t *testing.T) {
 	t.Helper()
-	was := run
+	wasRun := run
+	wasClip := copyClipboard
 	run = func(name string, args ...string) error {
 		h.calls = append(h.calls, append([]string{name}, args...))
 		return nil
 	}
-	t.Cleanup(func() { run = was })
+	copyClipboard = func(text string) error {
+		h.calls = append(h.calls, []string{"wl-copy", text})
+		return nil
+	}
+	t.Cleanup(func() {
+		run = wasRun
+		copyClipboard = wasClip
+	})
 }
 
 func (h *handedOver) arg(cmd string) []string {
@@ -338,9 +348,14 @@ func inScreener(t *testing.T, d *Daemon, subject string) bool {
 // cannot show the code must leave it exactly as it found it.
 func TestADaemonWithNoClipboardLeavesThePickupForTheDesktop(t *testing.T) {
 	d, _ := seedScreener(t)
-	was := run
+	wasRun := run
+	wasClip := copyClipboard
 	run = func(name string, args ...string) error { return exec.ErrNotFound }
-	t.Cleanup(func() { run = was })
+	copyClipboard = func(text string) error { return exec.ErrNotFound }
+	t.Cleanup(func() {
+		run = wasRun
+		copyClipboard = wasClip
+	})
 
 	out := deliverScreener(t, d, "otp5@example.com", "Your one-time code",
 		"Example <no-reply@example.org>", "Your code is 224466.\n")
@@ -435,5 +450,36 @@ func TestPickupListAndCopyHandItOverAgain(t *testing.T) {
 	}
 	if linkRow.Link != link || linkRow.Host != "portal.example.de" || linkRow.Code != "" {
 		t.Errorf("link row %+v, want the URL with its host and no code", linkRow)
+	}
+}
+
+func TestPickupRedactsSecretsFromLogsAndUsesEndOfOptions(t *testing.T) {
+	d, _ := seedScreener(t)
+	var logs bytes.Buffer
+	d.Log = log.New(&logs, "", 0)
+	var h handedOver
+	h.install(t)
+
+	secretToken := "super-secret-magic-token-9911"
+	link := "https://portal.example.de/eportal/auth/Registrierung?t=" + secretToken
+	out := deliverScreener(t, d, "redact@example.com", "Your verification code",
+		"Example Login <no-reply@example.com>",
+		"Your code is 771199.\nOr click "+link+"\n")
+	if got := d.collectPickups(context.Background(), d.Primary, out); len(got) != 1 {
+		t.Fatalf("collectPickups = %d, want 1", len(got))
+	}
+	logged := logs.String()
+	if strings.Contains(logged, "771199") {
+		t.Errorf("pickup log leaked OTP code: %q", logged)
+	}
+	if strings.Contains(logged, secretToken) {
+		t.Errorf("pickup log leaked magic-link token: %q", logged)
+	}
+	if !strings.Contains(logged, "portal.example.de") {
+		t.Errorf("pickup log should still name the host: %q", logged)
+	}
+	n := h.arg("notify-send")
+	if !slices.Contains(n, "--") {
+		t.Errorf("notify-send args missing -- delimiter: %v", n)
 	}
 }
