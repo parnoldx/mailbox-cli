@@ -2,6 +2,15 @@ const test = require("node:test")
 const assert = require("node:assert/strict")
 const Model = require("../Model.js")
 
+// Instants are built as wall clock in the machine's own zone, which is what the
+// pane reads and writes. Offset or epoch fixtures would pin the suite to one
+// zone; the CI runner is UTC.
+const at = (day, time) => {
+  const [y, m, d] = day.split("-").map(Number)
+  const [hh, mm] = (time || "00:00").split(":").map(Number)
+  return new Date(y, m - 1, d, hh, mm, 0, 0).getTime()
+}
+
 const ROSTER = [
   { count: 1344, kind: "events", name: "Kalender", color: "#CEE7FFFF" },
   { color: "#6600cc", count: 301, kind: "events", name: "Work" },
@@ -12,12 +21,12 @@ const ROSTER = [
 
 const AGENDA = [
   { all_day: true, calendar: "Work", date: "2026-08-31",
-    end: "2026-09-01T00:00:00+02:00", id: 1469, recurring: false,
-    start: "2026-08-31T00:00:00+02:00", summary: "Urlaub",
+    end: "2026-09-01T00:00:00", id: 1469, recurring: false,
+    start: "2026-08-31T00:00:00", summary: "Urlaub",
     time: "all day", uid: "all-day-1" },
   { all_day: false, calendar: "Work", date: "2026-08-31",
-    end: "2026-08-31T09:00:00+02:00", id: 1488, location: "IILS",
-    recurring: false, start: "2026-08-31T08:10:00+02:00",
+    end: "2026-08-31T09:00:00", id: 1488, location: "IILS",
+    recurring: false, start: "2026-08-31T08:10:00",
     summary: "Standup https://meet.google.com/abc-defg-hij",
     time: "08:10–09:00", uid: "standup" }
 ]
@@ -118,7 +127,7 @@ test("clicking a day-list row prefills the entry pane from what the agenda alrea
 test("a timed event spanning midnight round-trips to the same end, not a day further", () => {
   const overnight = {
     id: "shift", dateKey: "2026-08-31", allDay: false, calendarName: "Work",
-    time: "21:00", start: "2026-08-31T21:00:00+02:00", end: "2026-09-01T02:00:00+02:00",
+    time: "21:00", start: "2026-08-31T21:00:00", end: "2026-09-01T02:00:00",
     title: "Night shift", location: ""
   }
   const draft = Model.draftFromAgendaEvent(overnight)
@@ -130,9 +139,9 @@ test("a timed event spanning midnight round-trips to the same end, not a day fur
   // stay false or the built end lands a day past the real one.
   assert.equal(draft.endNextDay, false)
 
-  const built = Model.buildQuickAddRequest(draft, Date.parse("2026-08-31T00:00:00+02:00"))
+  const built = Model.buildQuickAddRequest(draft, Date.parse("2026-08-31T00:00:00"))
   assert.equal(built.ok, true)
-  assert.equal(built.request.endMs, Date.parse("2026-09-01T02:00:00+02:00"))
+  assert.equal(built.request.endMs, Date.parse("2026-09-01T02:00:00"))
 })
 
 test("the rest of the picture arrives from event view: notes, link, alarm, repeat", () => {
@@ -154,8 +163,8 @@ test("the rest of the picture arrives from event view: notes, link, alarm, repea
 
 test("an edit names the object by id and leaves the calendar alone", () => {
   const edit = Model.requestToArgs({
-    kind: "event", id: 1488, title: "Standup", startMs: 1756634400000,
-    endMs: 1756638000000, allDay: false, calendarName: "Work", location: "IILS" })
+    kind: "event", id: 1488, title: "Standup", startMs: at("2025-08-31", "12:00"),
+    endMs: at("2025-08-31", "13:00"), allDay: false, calendarName: "Work", location: "IILS" })
   assert.deepEqual(edit, {
     cmd: ["event", "edit"],
     args: { positional: "1488", title: "Standup",
@@ -198,8 +207,8 @@ test("a wire request becomes the daemon's command", () => {
     Model.requestToArgs({ kind: "complete", id: 1796, done: false }),
     { cmd: ["todo", "undone"], args: { positional: "1796" } })
   const event = Model.requestToArgs({
-    kind: "event", title: "Lunch", startMs: 1756634400000,
-    endMs: 1756638000000, allDay: false, calendarName: "Work",
+    kind: "event", title: "Lunch", startMs: at("2025-08-31", "12:00"),
+    endMs: at("2025-08-31", "13:00"), allDay: false, calendarName: "Work",
     location: "Cafe", description: "with Ana", link: "https://meet.google.com/abc" })
   assert.deepEqual(event, {
     cmd: ["event", "add"],
@@ -211,8 +220,8 @@ test("a wire request becomes the daemon's command", () => {
     }
   })
   const allDay = Model.requestToArgs({
-    kind: "event", title: "Urlaub", startMs: 1756634400000,
-    endMs: 1756807200000, allDay: true })
+    kind: "event", title: "Urlaub", startMs: at("2025-08-31"),
+    endMs: at("2025-09-02"), allDay: true })
   assert.equal(allDay.args.start, "2025-08-31")
   assert.equal(allDay.args.end, "2025-09-02")
   assert.equal(allDay.args.all_day, true)
@@ -220,7 +229,8 @@ test("a wire request becomes the daemon's command", () => {
 
 test("the rule, the reminder and the rank reach the daemon", () => {
   const repeating = Model.requestToArgs({
-    kind: "event", title: "Standup", startMs: 1756634400000, endMs: 1756638000000,
+    kind: "event", title: "Standup", startMs: at("2025-08-31", "12:00"),
+    endMs: at("2025-08-31", "13:00"),
     alertMinutes: 15, recurrence: { freq: "weekly", interval: 2 } })
   assert.equal(repeating.args.repeat, "FREQ=WEEKLY;INTERVAL=2")
   assert.equal(repeating.args.alarm, "15")
@@ -232,13 +242,13 @@ test("the rule, the reminder and the rank reach the daemon", () => {
   assert.equal(Model.repeatRule(null), "")
 
   const timed = Model.requestToArgs({
-    kind: "task", title: "Abgabe", dueMs: 1756654200000, dueHasTime: true, priority: 1 })
+    kind: "task", title: "Abgabe", dueMs: at("2025-08-31", "17:30"), dueHasTime: true, priority: 1 })
   assert.deepEqual(timed.args,
     { positional: "Abgabe", due: "2025-08-31 17:30", priority: "high" })
 
   // A due date without an hour stays a date: "by Friday" is not a promise
   // about midnight.
-  const dated = Model.requestToArgs({ kind: "task", title: "Rechnung", dueMs: 1756634400000 })
+  const dated = Model.requestToArgs({ kind: "task", title: "Rechnung", dueMs: at("2025-08-31") })
   assert.equal(dated.args.due, "2025-08-31")
   assert.equal(dated.args.priority, undefined)
   assert.deepEqual([1, 5, 9, null].map(Model.priorityWord), ["high", "medium", "low", ""])
@@ -256,7 +266,7 @@ test("a tick names the todo by id, and an untick undoes it", () => {
 
 test("a todo edit names the id and sends every field the pane can hold", () => {
   const full = Model.requestToArgs({
-    kind: "task", id: 1796, title: "Abgabe", dueMs: 1756654200000,
+    kind: "task", id: 1796, title: "Abgabe", dueMs: at("2025-08-31", "17:30"),
     dueHasTime: true, priority: 1, description: "letzte Fassung",
     link: "https://example.com/doc" })
   assert.deepEqual(full, {

@@ -3,14 +3,18 @@ const assert = require("node:assert/strict")
 const Model = require("../Model.js")
 
 const MINUTE = 60 * 1000
-const now = Date.parse("2026-08-23T10:00:00+02:00")
+
+// Every fixture is written without a zone offset, so it means wall clock in the
+// machine's own zone, which is what the pane reads and writes. An offset would
+// pin the whole suite to one zone and fail on the UTC CI runner.
+const now = Date.parse("2026-08-23T10:00:00")
 
 function event(overrides) {
   return Object.assign({
     id: "standup",
     title: "Standup",
-    start: "2026-08-23T10:05:00+02:00",
-    end: "2026-08-23T10:20:00+02:00",
+    start: "2026-08-23T10:05:00",
+    end: "2026-08-23T10:20:00",
     allDay: false,
     meetingUrl: "https://meet.google.com/abc-defg-hij"
   }, overrides)
@@ -19,21 +23,21 @@ function event(overrides) {
 test("nextEvent skips all-day and past events", () => {
   const events = [
     event({ id: "all", allDay: true, start: "2026-08-23", end: "2026-08-24" }),
-    event({ id: "past", start: "2026-08-23T09:00:00+02:00", end: "2026-08-23T09:30:00+02:00" }),
-    event({ id: "later", start: "2026-08-23T11:00:00+02:00", end: "2026-08-23T11:30:00+02:00" }),
-    event({ id: "soon", start: "2026-08-23T10:15:00+02:00", end: "2026-08-23T10:45:00+02:00" })
+    event({ id: "past", start: "2026-08-23T09:00:00", end: "2026-08-23T09:30:00" }),
+    event({ id: "later", start: "2026-08-23T11:00:00", end: "2026-08-23T11:30:00" }),
+    event({ id: "soon", start: "2026-08-23T10:15:00", end: "2026-08-23T10:45:00" })
   ]
   assert.equal(Model.nextEvent(events, now).id, "soon")
 })
 
 test("nextEvent keeps the meeting that is already in progress", () => {
   const events = [
-    event({ id: "current", start: "2026-08-23T09:55:00+02:00", end: "2026-08-23T10:25:00+02:00" }),
-    event({ id: "next", start: "2026-08-23T10:30:00+02:00", end: "2026-08-23T11:00:00+02:00" })
+    event({ id: "current", start: "2026-08-23T09:55:00", end: "2026-08-23T10:25:00" }),
+    event({ id: "next", start: "2026-08-23T10:30:00", end: "2026-08-23T11:00:00" })
   ]
   assert.equal(Model.nextEvent(events, now).id, "current")
   assert.equal(Model.isInProgress(events[0], now), true)
-  assert.equal(Model.nextEvent(events, Date.parse("2026-08-23T10:25:00+02:00")).id, "next")
+  assert.equal(Model.nextEvent(events, Date.parse("2026-08-23T10:25:00")).id, "next")
 })
 
 test("formatCountdown uses MeetingBar-style units and now", () => {
@@ -49,40 +53,40 @@ test("shouldAnnounce covers the lead window and only the first minutes after sta
   const upcoming = event()
   assert.equal(Model.shouldAnnounce(upcoming, now, 5), true)
   assert.equal(Model.shouldAnnounce(upcoming, now, 4), false)
-  assert.equal(Model.shouldAnnounce(event({ start: "2026-08-23T09:55:00+02:00", end: "2026-08-23T10:20:00+02:00" }), now, 15, 5), true)
-  assert.equal(Model.shouldAnnounce(event({ start: "2026-08-23T09:54:00+02:00", end: "2026-08-23T10:20:00+02:00" }), now, 15, 5), false)
+  assert.equal(Model.shouldAnnounce(event({ start: "2026-08-23T09:55:00", end: "2026-08-23T10:20:00" }), now, 15, 5), true)
+  assert.equal(Model.shouldAnnounce(event({ start: "2026-08-23T09:54:00", end: "2026-08-23T10:20:00" }), now, 15, 5), false)
   assert.equal(Model.shouldAnnounce(upcoming, now, 0), false)
 })
 
 test("an event alarm blips briefly, without a countdown", () => {
   // Start 10:50, alarm 50 minutes before it, blip window 1 minute.
-  const alarmed = event({ start: "2026-08-23T10:50:00+02:00", end: "2026-08-23T11:20:00+02:00", alarms: [50] })
+  const alarmed = event({ start: "2026-08-23T10:50:00", end: "2026-08-23T11:20:00", alarms: [50] })
 
   // Fires at 10:00 and shows for about a minute, then goes quiet.
   assert.equal(Model.shouldAnnounce(alarmed, now, 5, 1), true)
   assert.equal(Model.inAlarmBlip(alarmed, now, 5, 1), true)
-  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:00:30+02:00"), 5, 1), true)
-  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:01:30+02:00"), 5, 1), false)
-  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T09:59:00+02:00"), 5, 1), false)
+  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:00:30"), 5, 1), true)
+  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:01:30"), 5, 1), false)
+  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T09:59:00"), 5, 1), false)
 
   // No countdown in the long gap between the alarm and the ordinary lead...
-  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:30:00+02:00"), 5, 1), false)
+  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:30:00"), 5, 1), false)
   // ...and the ordinary 5-minute lead still takes over near the start, as a
   // real countdown rather than a blip.
-  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:46:00+02:00"), 5, 1), true)
-  assert.equal(Model.inAlarmBlip(alarmed, Date.parse("2026-08-23T10:46:00+02:00"), 5, 1), false)
+  assert.equal(Model.shouldAnnounce(alarmed, Date.parse("2026-08-23T10:46:00"), 5, 1), true)
+  assert.equal(Model.inAlarmBlip(alarmed, Date.parse("2026-08-23T10:46:00"), 5, 1), false)
 
   // An alarm at or inside the lead is just the countdown, never a blip.
-  const near = event({ start: "2026-08-23T10:05:00+02:00", end: "2026-08-23T10:20:00+02:00", alarms: [5] })
+  const near = event({ start: "2026-08-23T10:05:00", end: "2026-08-23T10:20:00", alarms: [5] })
   assert.equal(Model.inAlarmBlip(near, now, 5, 1), false)
 })
 
 test("shouldNudge waits out the first minute and gives up after five", () => {
-  const current = event({ id: "current", start: "2026-08-23T10:00:00+02:00", end: "2026-08-23T10:25:00+02:00" })
-  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:00:59+02:00")), false)
-  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:01:00+02:00")), true)
-  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:05:00+02:00")), true)
-  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:05:01+02:00")), false)
+  const current = event({ id: "current", start: "2026-08-23T10:00:00", end: "2026-08-23T10:25:00" })
+  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:00:59")), false)
+  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:01:00")), true)
+  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:05:00")), true)
+  assert.equal(Model.shouldNudge(current, Date.parse("2026-08-23T10:05:01")), false)
   assert.equal(Model.shouldNudge(current, now, 10 * MINUTE), false) // grace past the window
 })
 
@@ -92,7 +96,7 @@ test("shouldNudge needs a join link and a meeting that is actually running", () 
   assert.equal(Model.shouldNudge(event({ allDay: true, start: "2026-08-23", end: "2026-08-24" }), now), false)
   assert.equal(Model.shouldNudge(event(), now), false) // not started yet
   assert.equal(
-    Model.shouldNudge(event({ start: "2026-08-23T09:00:00+02:00", end: "2026-08-23T09:30:00+02:00" }), now),
+    Model.shouldNudge(event({ start: "2026-08-23T09:00:00", end: "2026-08-23T09:30:00" }), now),
     false
   ) // already over
   assert.equal(Model.shouldNudge(null, now), false)
@@ -101,7 +105,7 @@ test("shouldNudge needs a join link and a meeting that is actually running", () 
 test("isDismissed matches one occurrence and then stays quiet", () => {
   const upcoming = event()
   const key = Model.occurrenceKey(upcoming)
-  assert.equal(key, "standup|2026-08-23T10:05:00+02:00")
+  assert.equal(key, "standup|2026-08-23T10:05:00")
   assert.equal(Model.isDismissed(upcoming, key), true)
   assert.equal(Model.isDismissed(upcoming, ""), false)
   assert.equal(Model.isDismissed(event({ id: "other" }), key), false)
@@ -231,9 +235,9 @@ test("monthGrid carries the calendar colours of each day", () => {
 // ---- Natural-language quick-add ------------------------------------------
 //
 // The right-clicked day anchors everything: 2026-08-23 is a Sunday. nowMs is
-// fixed so relative windows (±2 years) stay deterministic.
+// fixed so relative windows (two years either way) stay deterministic.
 
-const nlNow = Date.parse("2026-08-23T10:00:00+02:00")
+const nlNow = Date.parse("2026-08-23T10:00:00")
 const nlDay = "2026-08-23"
 
 function parse(text, calendars) {
@@ -300,7 +304,7 @@ test("parseEventPhrase reads the C366 task examples", () => {
   // …and the parsed day has to reach the wire, date-only.
   const built = Model.buildQuickAddRequest(
     Object.assign(groceries, { kind: "task" }), nlNow).request
-  assert.equal(built.dueMs, Date.parse("2026-08-24T00:00:00+02:00"))
+  assert.equal(built.dueMs, Date.parse("2026-08-24T00:00:00"))
   assert.equal(built.dueHasTime, false)
   assert.equal(built.priority, 9)
 
@@ -458,7 +462,7 @@ test("a phrase can name its own start: in 20 min, in 3 days, now", () => {
 
   // Typed at 23:50, "in 20 min" lands tomorrow: the phrase named a day, so
   // the date chip follows it.
-  const late = Date.parse("2026-08-23T23:50:00+02:00")
+  const late = Date.parse("2026-08-23T23:50:00")
   const across = Model.parseEventPhrase("call in 20 min", "2026-08-23", late, [])
   assert.equal(across.dateKey, "2026-08-24")
   assert.equal(across.startTime, "00:10")
@@ -724,23 +728,23 @@ const baseDraft = () => Object.assign(Model.fallbackDraft("Lunch", "2026-08-23",
 test("buildQuickAddRequest builds timed, all-day and multi-day events", () => {
   const timed = Model.buildQuickAddRequest(baseDraft(), nlNow)
   assert.equal(timed.ok, true)
-  assert.equal(timed.request.startMs, Date.parse("2026-08-23T12:30:00+02:00"))
-  assert.equal(timed.request.endMs, Date.parse("2026-08-23T13:30:00+02:00"))
+  assert.equal(timed.request.startMs, Date.parse("2026-08-23T12:30:00"))
+  assert.equal(timed.request.endMs, Date.parse("2026-08-23T13:30:00"))
   assert.equal(timed.request.allDay, false)
 
   const midnightWrap = Model.buildQuickAddRequest(
     Object.assign(baseDraft(), { startTime: "21:00", endTime: "02:00", endNextDay: true }), nlNow)
-  assert.equal(midnightWrap.request.endMs, Date.parse("2026-08-24T02:00:00+02:00"))
+  assert.equal(midnightWrap.request.endMs, Date.parse("2026-08-24T02:00:00"))
 
   const allDay = Model.buildQuickAddRequest(
     Object.assign(Model.fallbackDraft("Off", "2026-08-23", "event"), {}), nlNow)
   assert.equal(allDay.request.allDay, true)
   assert.equal(allDay.request.endMs, null)
-  assert.equal(allDay.request.startMs, Date.parse("2026-08-23T00:00:00+02:00"))
+  assert.equal(allDay.request.startMs, Date.parse("2026-08-23T00:00:00"))
 
   const multi = Model.buildQuickAddRequest(
     Object.assign(Model.fallbackDraft("Retreat", "2026-08-23", "event"), { endDateKey: "2026-08-26" }), nlNow)
-  assert.equal(multi.request.endMs, Date.parse("2026-08-27T00:00:00+02:00")) // exclusive
+  assert.equal(multi.request.endMs, Date.parse("2026-08-27T00:00:00")) // exclusive
 
   const summary = Model.formatEntrySummary(midnightWrap.request)
   assert.match(summary, /Lunch/)
@@ -769,14 +773,14 @@ test("buildQuickAddRequest builds tasks with iCalendar priorities", () => {
     [mk("high"), mk("medium"), mk("low"), mk(null)].map(r => r.request.priority),
     [1, 5, 9, null])
   const high = mk("high").request
-  assert.equal(high.dueMs, Date.parse("2026-08-24T17:00:00+02:00"))
+  assert.equal(high.dueMs, Date.parse("2026-08-24T17:00:00"))
   assert.equal(Model.formatEntrySummary(high).indexOf("!!!") > 0, true)
 
   // A task with a day but no hour is due on that day, date-only, the pane
   // always shows a date, so "buy milk tomorrow" must not lose it on write.
   const dateOnly = Model.buildQuickAddRequest(
     Model.fallbackDraft("Someday", "2026-08-24", "task"), nlNow)
-  assert.equal(dateOnly.request.dueMs, Date.parse("2026-08-24T00:00:00+02:00"))
+  assert.equal(dateOnly.request.dueMs, Date.parse("2026-08-24T00:00:00"))
   assert.equal(dateOnly.request.dueHasTime, false)
   assert.match(Model.formatEntrySummary(dateOnly.request), /due Mon 24 Aug/)
 
@@ -1113,10 +1117,10 @@ test("defaultEndTime is an hour on, wrapping past midnight", () => {
 // The time a chip opens on: the next quarter hour, and at the end of the day
 // the last quarter that is still tonight rather than the next day.
 test("defaultStartTime is the next quarter hour", () => {
-  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:33:00+02:00")), "13:45")
-  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:45:00+02:00")), "13:45")
-  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:46:00+02:00")), "14:00")
-  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T23:50:00+02:00")), "23:45")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:33:00")), "13:45")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:45:00")), "13:45")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T13:46:00")), "14:00")
+  assert.equal(Model.defaultStartTime(Date.parse("2026-08-23T23:50:00")), "23:45")
 })
 
 // ---- Tasks: placement, the week bucket, and the display-only rollover.
@@ -1455,8 +1459,8 @@ test("the teams request carries teams and invitees only on a teams calendar", ()
 test("requestToArgs on an edit sends only the difference, case-insensitively", () => {
   const base = {
     kind: "event", id: 1488, title: "Standup",
-    startMs: Date.parse("2026-08-31T08:10:00+02:00"),
-    endMs: Date.parse("2026-08-31T09:00:00+02:00"),
+    startMs: Date.parse("2026-08-31T08:10:00"),
+    endMs: Date.parse("2026-08-31T09:00:00"),
     teams: true, teamsLocked: true,
     originalInvitees: [
       { address: "ana@example.com", name: "Ana", answer: "accepted" },

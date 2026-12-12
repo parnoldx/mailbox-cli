@@ -29,3 +29,7 @@ jobs:
           plugins/mailbox.clock/tests/run
           plugins/mailbox.email/tests/run
           plugins/pa.todo/tests/run
+      # The runner is UTC and the developer's machine is not. Running the clock
+      # suite once more in a foreign, offset and DST-bearing zone keeps fixtures
+      # from being pinned to the author's timezone again.
+      - run: TZ=Pacific/Auckland plugins/mailbox.clock/tests/run
